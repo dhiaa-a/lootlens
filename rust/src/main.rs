@@ -16,6 +16,7 @@ mod digits;
 mod earnings;
 mod draw;
 mod engine;
+mod filter;
 mod follower;
 mod matcher;
 mod ncc;
@@ -178,6 +179,18 @@ fn main() -> Result<()> {
     }
     if let Some(i) = args.iter().position(|a| a == "--stash-scan") {
         return stash_scan_cli(args.get(i + 1).map(String::as_str).unwrap_or("frame.png"), &cfg);
+    }
+    if let Some(i) = args.iter().position(|a| a == "--filter-preview") {
+        // build the price filter into any file, without touching the game's folder
+        let prices = PriceBook::new(util::app_dir().join("cache"), &cfg.league);
+        prices.refresh(cfg.price_refresh_minutes as f64 * 60.0, false);
+        let dir = filter::game_dir().ok_or_else(|| anyhow::anyhow!("PoE2 settings folder not found"))?;
+        let base = filter::base_name(&dir, &cfg.filter_base).ok_or_else(|| anyhow::anyhow!("no filter selected in the game"))?;
+        let min_ex = config::to_exalted(cfg.filter_min_value, &cfg.filter_min_unit, &prices.rates());
+        let out = args.get(i + 1).map(String::as_str).unwrap_or("LootLens.filter");
+        let rep = filter::write(&dir, std::path::Path::new(out), &base, &prices, cfg.highlight_ex, min_ex)?;
+        println!("{rep:#?}");
+        return Ok(());
     }
     if let Some(i) = args.iter().position(|a| a == "--render-samples") {
         let prices = Arc::new(PriceBook::new(util::app_dir().join("cache"), &cfg.league));

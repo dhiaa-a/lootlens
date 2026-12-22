@@ -66,6 +66,11 @@ pub struct Config {
     pub show_ground_badges: bool,
     pub stash_borders: bool, // coloured borders on valuable items in the stash/inventory
     pub price_refresh_minutes: u64,
+    // --- loot filter written from market prices --------------------------------
+    pub filter_min_value: f64,
+    pub filter_min_unit: String,
+    pub filter_auto: bool,   // keep an existing LootLens.filter in step with prices
+    pub filter_base: String, // the filter it is built on (remembered once ours is active)
     pub window_title: String,
     pub client_log: String,
     pub hud_x: f32,
@@ -99,6 +104,10 @@ impl Default for Config {
             show_ground_badges: true,
             stash_borders: true,
             price_refresh_minutes: 60,
+            filter_min_value: 1.0,
+            filter_min_unit: "ex".into(),
+            filter_auto: true,
+            filter_base: String::new(),
             window_title: "Path of Exile 2".into(),
             client_log: String::new(),
             hud_x: 0.012,

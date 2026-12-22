@@ -29,15 +29,16 @@ const ITEM_TYPES: &[&str] = &[
     "UniqueSanctumRelics", "UniqueTablets", "PrecursorTablets",
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PKind {
+    #[default]
     Currency,
     Unique,
     UniqueBase, // unidentified unique: the label only shows the base type
     BaseItem,   // e.g. precursor tablets, priced by base type
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 #[allow(dead_code)] // id/category kept for the stash-highlighting work
 pub struct PriceEntry {
     pub name: String,
@@ -303,13 +304,14 @@ impl PriceBook {
                     best.insert(n, (v, cnt));
                 }
             }
+            let fewest = best.values().map(|b| b.1).fold(f64::MAX, f64::min); // listings of the least listed unique
             let mut cands: Vec<(String, f64)> = best.into_iter().map(|(n, (v, _))| (n, v)).collect();
             cands.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap().then(a.0.cmp(&b.0)));
             let key = base.to_lowercase();
             if !entries.contains_key(&key) && !cands.is_empty() {
                 entries.insert(key, PriceEntry {
                     name: base, id: String::new(), divine: cands[0].1, category: "Unique base".into(),
-                    kind: PKind::UniqueBase, volume: 0.0, change_7d: 0.0, candidates: cands,
+                    kind: PKind::UniqueBase, volume: fewest, change_7d: 0.0, candidates: cands,
                 });
             }
         }
@@ -509,6 +511,7 @@ pub mod tests {
         let robe = b.get("Silk Robe").unwrap();
         assert_eq!(robe.kind, PKind::UniqueBase);
         assert_eq!(robe.divine, 2000.0);
+        assert!(robe.volume > 0.0); // the loot filter ignores bases without listings
         assert_eq!(robe.candidates.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["Temporalis", "Cloak of Flame"]);
         let tab = b.get("Overseer Tablet").unwrap();
         assert_eq!((tab.kind, tab.divine), (PKind::BaseItem, 1.5)); // median of listings

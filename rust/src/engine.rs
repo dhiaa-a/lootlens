@@ -103,6 +103,16 @@ pub fn capture_thread(sh: Arc<Shared>) {
 
 pub fn refresh_thread(sh: Arc<Shared>) {
     let mut waited = 0u64;
+    let sync_filter = || {
+        if sh.cfg.read().filter_auto && !sh.test_mode {
+            match crate::filter::update(&sh, false) {
+                Ok(r) if r.changed => sh.hud.lock().toast("Loot filter updated: reload it in Options > Game"),
+                Ok(_) => {}
+                Err(e) => log::info!("filter not updated: {e}"),
+            }
+        }
+    };
+    sync_filter();
     while !sh.stopping() {
         std::thread::sleep(Duration::from_secs(1));
         waited += 1;
@@ -110,6 +120,7 @@ pub fn refresh_thread(sh: Arc<Shared>) {
         if waited >= every {
             waited = 0;
             sh.prices.refresh(every as f64, true);
+            sync_filter();
         }
     }
 }

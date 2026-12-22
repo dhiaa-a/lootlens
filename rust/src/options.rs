@@ -68,7 +68,7 @@ impl OptionsHost {
                     ui.horizontal(|ui| {
                         ui.heading("LootLens");
                         ui.add_space(12.0);
-                        for (i, name) in ["Settings", "Earnings", "Prices", "Stash"].iter().enumerate() {
+                        for (i, name) in ["Settings", "Earnings", "Prices", "Stash", "Filter"].iter().enumerate() {
                             if ui.selectable_label(tab.load(Ordering::Relaxed) == i, *name).clicked() {
                                 tab.store(i, Ordering::Relaxed);
                             }
@@ -79,6 +79,10 @@ impl OptionsHost {
                         1 => maps_tab(ui, &sh, &c.display_unit),
                         2 => prices_tab(ui, &sh, &c.display_unit, &mut pui.lock()),
                         3 => wealth_tab(ui, &sh, &c.display_unit),
+                        4 => {
+                            let unit = c.display_unit.clone();
+                            changed |= filter_tab(ui, &sh, &mut c, &unit);
+                        }
                         _ => changed |= settings_tab(ui, ctx, &sh, &flag, &mut c),
                     }
                 });
@@ -275,6 +279,53 @@ fn wealth_tab(ui: &mut egui::Ui, sh: &Shared, unit: &str) {
         w.forget(i);
         w.save_if_due(now, true);
     }
+}
+
+fn filter_tab(ui: &mut egui::Ui, sh: &Shared, c: &mut crate::config::Config, unit: &str) -> bool {
+    let mut changed = false;
+    let dir = crate::filter::game_dir();
+    let exists = dir.as_ref().is_some_and(|d| d.join(crate::filter::FILE).is_file());
+    ui.label("Builds LootLens.filter: your own filter with live market prices in front. Your filter itself is never changed.");
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.label("Hide currency stacks worth less than");
+        changed |= ui.add(egui::DragValue::new(&mut c.filter_min_value).range(0.0..=100000.0).speed(0.1)).changed();
+        egui::ComboBox::from_id_salt("filterunit").selected_text(c.filter_min_unit.clone()).width(60.0).show_ui(ui, |ui| {
+            for u in ["ex", "c", "div"] {
+                changed |= ui.selectable_value(&mut c.filter_min_unit, u.to_string(), u).changed();
+            }
+        });
+    });
+    changed |= ui.checkbox(&mut c.filter_auto, "keep it up to date when prices refresh").changed();
+    ui.add_space(6.0);
+    if ui.button(if exists { "Update LootLens.filter now" } else { "Create LootLens.filter" }).clicked() {
+        *sh.cfg.write() = c.clone();
+        let msg = match crate::filter::update(sh, true) {
+            Ok(r) => format!("Filter written (built on \"{}\")", r.base),
+            Err(e) => format!("Filter not written: {e}"),
+        };
+        c.filter_base = sh.cfg.read().filter_base.clone();
+        sh.hud.lock().toast(msg);
+        changed = true;
+    }
+    if exists {
+        ui.label(RichText::new("In game: Options > Game > Item Filter, choose LootLens once. After an update, press reload there.").color(GOLD));
+    }
+    ui.separator();
+    let Some(r) = sh.filter.lock().clone() else {
+        ui.label(RichText::new("Nothing written yet in this session.").weak());
+        return changed;
+    };
+    ui.label(format!("Built on \"{}\", prices in {}", r.base, unit));
+    for (name, n) in &r.tiers {
+        ui.label(format!("  {n} item types {name}"));
+    }
+    ui.label(format!("  {} unique bases always worth 1 div or more", r.uniques));
+    ui.label(format!("  {} item types trade too little to judge: left to your filter", r.thin));
+    ui.collapsing(format!("{} item types hidden when a single one drops", r.hidden.len()), |ui| {
+        egui::ScrollArea::vertical().show(ui, |ui| ui.label(r.hidden.join(", ")));
+    });
+    changed
 }
 
 fn prices_tab(ui: &mut egui::Ui, sh: &Shared, unit: &str, st: &mut PriceUi) {
