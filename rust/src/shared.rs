@@ -36,6 +36,7 @@ pub struct HudState {
     pub session: Session,
     pub zone: Option<String>,
     pub status: String,
+    pub problems: usize, // saved by the problem reports this session
     pub clip: Option<(String, f64)>,
     pub toast: Option<(String, f64)>,
 }

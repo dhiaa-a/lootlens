@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use crate::problems::Suspicion;
 use crate::capture::{Acquired, Duplicator};
 use crate::clientlog::{ClientLogTail, find_client_log, parse_item_text};
 use crate::follower::{FollowItem, Source, make_template};
@@ -179,6 +180,11 @@ pub fn scanner_thread(sh: Arc<Shared>) {
     let mut market_seen: Option<Instant> = None;
     let mut was_covered: Vec<win::Rect4> = vec![];
     let mut recorder = crate::recorder::Recorder::from_args();
+    // test runs only report where they are told to
+    let report_root = if sh.test_mode { std::env::var_os("LOOTLENS_REPORTS").map(Into::into) } else { Some(crate::problems::Reporter::default_root()) };
+    let mut reporter = report_root.map(|root| crate::problems::Reporter::new(root, local_stamp()));
+    let mut judge = crate::problems::Judge::default();
+    let mut copied: Option<Copied> = None; // Ctrl+C text still to be compared with the screen
     let mut hover: Option<(String, Instant, bool)> = None; // tooltip key, since when, lookup requested
     let csv_path = app_dir().join("drops.csv");
     let csv_new = !csv_path.exists();
@@ -241,6 +247,7 @@ pub fn scanner_thread(sh: Arc<Shared>) {
         if seq != clip_seq {
             clip_seq = seq;
             let text = win::clipboard_text().unwrap_or_default();
+            copied = Copied::new(&text, &sh).filter(|_| active && cfg.problem_reports);
             let rare = crate::smart::parse_gear(&text).filter(|_| cfg.lookup_enabled).and_then(|mut g| {
                 let known = if g.rarity == "Unique" { crate::uniques::identify(&mut g, &sh.prices) } else { g.rarity == "Rare" && crate::smart::category(&g.class).is_some() };
                 known.then_some(g)
@@ -323,6 +330,7 @@ pub fn scanner_thread(sh: Arc<Shared>) {
             *sh.marks.lock() = Marks::default();
             sh.follow.lock().clear();
             hover = None;
+            copied = None;
             sh.hud.lock().status = "market open: prices hidden".into();
             std::thread::sleep(Duration::from_millis(cfg.scan_interval_ms).saturating_sub(t_start.elapsed()).max(Duration::from_millis(30)));
             continue;
@@ -331,6 +339,7 @@ pub fn scanner_thread(sh: Arc<Shared>) {
 
         let mut booked: Vec<String> = vec![];
         let mut dropped: Vec<String> = vec![];
+        let mut signs: Vec<Suspicion> = vec![];
         // --- stash / inventory value borders ---------------------------------------------------
         scan_n += 1;
         if !cfg.stash_borders {
@@ -389,6 +398,10 @@ pub fn scanner_thread(sh: Arc<Shared>) {
         for (di, tid) in res.assigned.iter().enumerate() {
             let Some(tid) = tid else { continue };
             let Some(t) = tracker.track_mut(*tid) else { continue };
+            if t.kind == Kind::Ground && dets[di].kind == Kind::Ground && dets[di].qty < t.qty && t.name != "Gold" {
+                let l = &dets[di].line;
+                signs.push(Suspicion::new("flicker", format!("{} read as {}x after {}x ({:?})", t.name, dets[di].qty, t.qty, l.text), Some((l.x, l.y, l.w, l.h)), 0.0).same_as(&t.name));
+            }
             let mut p = pays[di].clone();
             p.hover = t.kind == Kind::Hover;
             if p.kind == PayKind::Currency {
@@ -413,6 +426,9 @@ pub fn scanner_thread(sh: Arc<Shared>) {
             let Some(p) = &t.payload else { continue };
             // the rest of a stack that was first read too small is booked as a second line
             let qty = more.unwrap_or(t.qty);
+            if let Some(m) = more {
+                signs.push(Suspicion::new("late-stack", format!("{} counted as {}x, it is {}x", t.name, t.qty.saturating_sub(m), t.qty), Some((t.x as i32, t.y as i32, t.w as i32, t.h as i32)), 0.0));
+            }
             let value_ex = p.value_ex.map(|v| v * qty as f64 / t.qty.max(1) as f64);
             let ev = DropEvent { name: p.label.clone(), qty, value_ex, at: now };
             log::info!("drop: {}x {} = {:?} ex", ev.qty, ev.name, ev.value_ex);
@@ -434,7 +450,8 @@ pub fn scanner_thread(sh: Arc<Shared>) {
         let (cx, cy) = win::cursor_pos();
         let origin = sh.game.read().rect.map_or((0, 0), |r| (r.0, r.1));
         let cursor = ((cx - origin.0) as f64, (cy - origin.1) as f64);
-        let card = tooltip_item(&sh, &cfg, &fr.lines, &frame, &gray_half, &mut hover);
+        let mut tip_gear = None;
+        let card = tooltip_item(&sh, &cfg, &fr.lines, &frame, &gray_half, &mut hover, &mut tip_gear);
         let shown = if card.is_some() { None } else { hovered_track(&tracker.tracks, cursor, now) };
         let mut items: Vec<FollowItem> = tracker
             .tracks
@@ -450,6 +467,47 @@ pub fn scanner_thread(sh: Arc<Shared>) {
             .collect();
         let card_shown = card.as_ref().and_then(|c| c.payload.as_ref()).and_then(|p| p.lookup.clone());
         items.extend(card);
+        if let Some(rep) = reporter.as_mut().filter(|_| cfg.problem_reports) {
+            rep.scans += 1;
+            rep.drops += dropped.len() as u64;
+            let trade = sh.trade.read().clone();
+            signs.extend(judge.in_frame(&frame, &fr, &pipe.matcher, &|s| trade.as_ref().and_then(|d| d.find_base(s))));
+            if cfg.lookup_enabled && card_shown.is_none() && shown.is_none() {
+                signs.extend(crate::problems::unpriced_tooltip(&fr.lines));
+            }
+            if let Some(c) = card_shown.as_ref().filter(|c| c.title.ends_with(" unread)") || hover.as_ref().is_some_and(|h| h.0.contains('?'))) {
+                signs.push(Suspicion::new("unread-mods", c.title.clone(), None, 1.5));
+            }
+            signs.extend(crate::problems::unread_cells(&sh.marks.lock().items));
+            if let Some(c) = copied.as_mut() {
+                match c.check(&fr.dets, tip_gear.as_ref(), &sh.marks.lock().items, cursor) {
+                    Checked::Again => {}
+                    Checked::Dropped => copied = None,
+                    Checked::Done(diff) => {
+                        rep.copies.0 += 1;
+                        rep.copies.1 += diff.is_empty() as u64;
+                        if !diff.is_empty() {
+                            signs.push(Suspicion::new("copy", format!("{}: {}", c.name(), diff.join("; ")), Some((cursor.0 as i32 - 35, cursor.1 as i32 - 35, 70, 70)), 0.0));
+                        }
+                        copied = None;
+                    }
+                }
+            }
+            let found = rep.due(signs, now);
+            if !found.is_empty() {
+                let zone = sh.hud.lock().zone.clone().unwrap_or_default();
+                let info = serde_json::json!({
+                    "problems": found.iter().map(|s| serde_json::json!({ "kind": s.kind, "what": s.what, "rect": s.rect })).collect::<Vec<_>>(),
+                    "zone": zone, "cursor": [cursor.0, cursor.1], "covered": covered,
+                    "card": card_shown.as_ref().map(|c| format!("{c:?}")), "tooltip": tip_gear.as_ref().map(|g| format!("{g:?}")),
+                    "detections": fr.dets.iter().map(|d| format!("{:?} {}x {} score {:.0} at {},{} from {:?}", d.kind, d.qty, d.name, d.score, d.line.x, d.line.y, d.line.text)).collect::<Vec<_>>(),
+                    "lines": fr.lines.iter().map(|l| serde_json::json!([l.x, l.y, l.w, l.h, l.text])).collect::<Vec<_>>(),
+                });
+                rep.save(found, &frame, local_iso()[11..].to_string(), zone, info);
+            }
+            sh.hud.lock().problems = rep.found();
+            rep.write_if_due(&format!("LootLens {}, league {}, game {}x{}.", env!("CARGO_PKG_VERSION"), sh.prices.league(), frame.w, frame.h), now);
+        }
         if let Some(rec) = recorder.as_mut() {
             let hovered = shown.and_then(|id| tracker.track(id)).and_then(|t| t.payload.as_ref()).map(|p| format!("{} x{} = {:?} ex{}", p.label, p.qty, p.value_ex, if p.thin { " (thin)" } else { "" }));
             let tooltip = fr.lines.iter().any(|l| l.text.to_lowercase().contains("item level"));
@@ -480,6 +538,68 @@ pub fn scanner_thread(sh: Arc<Shared>) {
 
         let spent = t_start.elapsed();
         std::thread::sleep(Duration::from_millis(cfg.scan_interval_ms).saturating_sub(spent).max(Duration::from_millis(30)));
+    }
+    if let Some(rep) = reporter.as_mut() {
+        rep.finish();
+    }
+}
+
+/// An item copied with Ctrl+C, to be compared with what the screen reading makes of it.
+struct Copied {
+    item: crate::clientlog::CopiedItem,
+    gear: Option<crate::smart::GearText>, // rares and uniques
+    cursor: Option<(f64, f64)>,
+    tries: u32,
+}
+
+enum Checked {
+    Again,
+    Dropped, // the cursor has left the item
+    Done(Vec<String>),
+}
+
+impl Copied {
+    /// Only items whose reading can be judged: the ones with a market price, rares and identified uniques.
+    fn new(text: &str, sh: &Shared) -> Option<Self> {
+        let item = parse_item_text(text)?;
+        if text.contains("\nNote:") {
+            return None; // has an asking price: not priced on purpose
+        }
+        let gear = match item.rarity.as_str() {
+            "Rare" | "Unique" => {
+                (sh.cfg.read().lookup_enabled && sh.trade.read().is_some()).then_some(())?;
+                let mut g = crate::smart::parse_gear(text)?;
+                let known = if g.rarity == "Unique" { crate::uniques::identify(&mut g, &sh.prices) } else { crate::smart::category(&g.class).is_some() };
+                Some(known.then_some(g)?)
+            }
+            _ => {
+                sh.prices.exalted_value(&item.name, 1)?;
+                None
+            }
+        };
+        Some(Self { item, gear, cursor: None, tries: 0 })
+    }
+
+    fn name(&self) -> &str {
+        self.gear.as_ref().map_or(&self.item.name, |g| &g.name)
+    }
+
+    /// One reading may fail, so a mismatch has to hold for a few frames.
+    fn check(&mut self, dets: &[Detection], tip: Option<&crate::smart::GearText>, marks: &[crate::stash::CellMark], cursor: (f64, f64)) -> Checked {
+        let start = *self.cursor.get_or_insert(cursor);
+        if (cursor.0 - start.0).hypot(cursor.1 - start.1) > 40.0 {
+            return Checked::Dropped;
+        }
+        self.tries += 1;
+        let cell = marks.iter().find(|m| {
+            let (dx, dy) = (cursor.0 as f32 - m.x, cursor.1 as f32 - m.y);
+            dx >= 0.0 && dy >= 0.0 && dx < m.size && dy < m.size
+        });
+        let diff = match &self.gear {
+            Some(g) => crate::problems::compare_gear(g, tip),
+            None => crate::problems::compare_stack(&self.item, dets, cell),
+        };
+        if diff.is_empty() || self.tries >= 4 { Checked::Done(diff) } else { Checked::Again }
     }
 }
 
@@ -536,7 +656,7 @@ fn blank(f: &mut FullFrame, r: win::Rect4) -> Option<win::Rect4> {
 /// Hovered base/magic item -> trade lookup card, anchored to the tooltip header.
 fn tooltip_item(
     sh: &Shared, cfg: &crate::config::Config, lines: &[crate::ocr::OcrLine], frame: &FullFrame, gray_half: &Gray,
-    hover: &mut Option<(String, Instant, bool)>,
+    hover: &mut Option<(String, Instant, bool)>, read: &mut Option<crate::smart::GearText>,
 ) -> Option<FollowItem> {
     let data = if cfg.lookup_enabled { sh.trade.read().clone() } else { None };
     let mut tip = data.as_ref().and_then(|d| {
@@ -552,6 +672,7 @@ fn tooltip_item(
         t.unmatched_mods = 0; // unread rolls are listed on the card
         usual_ex = t.gear.as_ref().and_then(|g| sh.prices.unique(&g.name, &g.base)).map(|u| sh.prices.to_exalted(u.divine));
     }
+    *read = tip.as_ref().and_then(|t| t.gear.clone());
     let request = tip.as_ref().and_then(|t| match &t.gear {
         Some(g) => {
             // the same item under a slightly different reading keeps its card
@@ -673,6 +794,24 @@ mod tests {
 
     fn tooltip(name: &str, kind: PayKind, x: i32, y: i32) -> (Detection, PayKind) {
         (Detection { name: name.into(), qty: 1, score: 100.0, line: OcrLine::new(name, x, y, 200, 24), kind: Kind::Hover, style: Style::Unique }, kind)
+    }
+
+    #[test]
+    fn a_copied_item_is_checked_until_it_agrees() {
+        let item = parse_item_text("Item Class: Stackable Currency\nRarity: Currency\nChaos Orb\n--------\nStack Size: 20/20\n").unwrap();
+        let copied = || Copied { item: item.clone(), gear: None, cursor: None, tries: 0 };
+        let read = |qty| vec![Detection { qty, ..tooltip("Chaos Orb", PayKind::Currency, 500, 500).0 }];
+        let mut c = copied();
+        assert!(matches!(c.check(&read(2), None, &[], (0.0, 0.0)), Checked::Again)); // one bad frame is no problem
+        assert!(matches!(c.check(&read(20), None, &[], (5.0, 0.0)), Checked::Done(d) if d.is_empty()));
+        let mut c = copied();
+        for _ in 0..3 {
+            assert!(matches!(c.check(&read(2), None, &[], (0.0, 0.0)), Checked::Again));
+        }
+        assert!(matches!(c.check(&read(2), None, &[], (0.0, 0.0)), Checked::Done(d) if d.len() == 1));
+        let mut c = copied();
+        c.check(&[], None, &[], (0.0, 0.0));
+        assert!(matches!(c.check(&[], None, &[], (300.0, 0.0)), Checked::Dropped)); // moved on to something else
     }
 
     fn tracker(tips: &[(Detection, PayKind)], now: f64) -> DropTracker {

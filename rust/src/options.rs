@@ -143,6 +143,17 @@ fn settings_tab(ui: &mut egui::Ui, ctx: &egui::Context, sh: &Shared, flag: &Atom
         ui.label("Item lookup");
         changed |= ui.checkbox(&mut c.lookup_enabled, "hover prices for gear (bases, magic, rares) from the trade site").changed();
         ui.end_row();
+        ui.label("Problem reports");
+        ui.horizontal(|ui| {
+            changed |= ui.checkbox(&mut c.problem_reports, "save the screen when a reading looks wrong").changed();
+            ui.label(RichText::new(format!("{} this session", sh.hud.lock().problems)).weak());
+            if ui.button("Open folder").clicked() {
+                let dir = crate::problems::Reporter::default_root();
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = std::process::Command::new("explorer").arg(dir).spawn();
+            }
+        });
+        ui.end_row();
         ui.label("Lookup delay (ms)");
         changed |= ui.add(egui::DragValue::new(&mut c.lookup_dwell_ms).range(200..=5000).speed(20)).changed();
         ui.end_row();

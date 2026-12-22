@@ -94,6 +94,11 @@ impl ItemMatcher {
         self.canon.len()
     }
 
+    pub fn has(&self, name: &str) -> bool {
+        let norm = normalize(name);
+        self.canon.iter().any(|c| c.0 == norm)
+    }
+
     /// (canonical name, qty, score) for one OCR line.
     pub fn match_text(&self, text: &str) -> Option<(String, u32, f32)> {
         let raw = text.trim();
@@ -186,6 +191,29 @@ impl ItemMatcher {
             }
         }).collect();
         if found.is_empty() { vec![l] } else { found }
+    }
+
+    /// The item name that `text` nearly is: too far off to be accepted, too close to be anything else.
+    pub fn near_miss(&self, text: &str) -> Option<(String, f32)> {
+        const CLOSE: f64 = 74.0;
+        const PART: f64 = 86.0;
+        if self.match_text(text).is_some() {
+            return None;
+        }
+        let raw = text.trim();
+        let norm = normalize(QTY_PREFIX.captures(raw).map_or(raw, |m| m.get(2).unwrap().as_str()));
+        let n = norm.chars().count();
+        if n < 8 {
+            return None;
+        }
+        // a label may be partly hidden: the end of a longer name (not the start: "The Trialmaster" is a boss with a key
+        // named after him)
+        let part = |name: &str| {
+            let all: Vec<char> = name.chars().collect();
+            ratio100(&norm, &all[all.len() - n..].iter().collect::<String>())
+        };
+        let score = |c: &(String, String, usize)| if c.2.abs_diff(n) <= n / 4 { ratio100(&norm, &c.0) } else if n >= 14 && c.2 > n { part(&c.0) - (PART - CLOSE) } else { 0.0 };
+        self.canon.iter().map(|c| (score(c), c)).filter(|(s, _)| *s >= CLOSE).max_by(|a, b| a.0.partial_cmp(&b.0).unwrap()).map(|(s, c)| (c.1.clone(), s as f32))
     }
 
     /// Match all lines and classify each as a ground label or a hover tooltip.

@@ -226,3 +226,14 @@ check suggest screen reading at the least. Memory reading can't be ruled out, an
 - Item names of 30 letters and more below a label looked like tooltip text, so whole piles were taken for tooltips and not booked. Lines that are item names no longer count.
 - A stack that turns out bigger after it was booked (read twice) adds the difference as a second line in drops.csv.
 - Ctrl+C on an item that was just priced reuses the answer; a search waits up to a minute for its turn instead of failing.
+
+### Problem reports (2026-12-23)
+- `problems.rs` looks for signs of a misreading in every scan, so nobody has to take snapshots. Checked on the 104 saved
+  frames: one finding, and it is real ("TL S SOUL ORE OF FOULNESS", a partly hidden label that was never counted).
+- The first version flagged quest texts in nearly every frame ("Keepers of the Flame" is 81% Keeper of the Arc). Item
+  names are printed in capitals, quests are not.
+- A stack number that is lost completely leaves a perfect item name. The label's box shows it: the text sits in the
+  middle, so a box that goes on much further to the left than to the right has something unread in it. No false alarms
+  in the 104 frames. The same measure could trigger a second reading.
+- Ctrl+C text is exact, so each copy is a free check of the tooltip, the stash picture and the stack number.
+- Not covered: a wrong but valid item name, unless it is copied.

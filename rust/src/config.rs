@@ -66,6 +66,7 @@ pub struct Config {
     pub show_ground_badges: bool,
     pub stash_borders: bool, // coloured borders on valuable items in the stash/inventory
     pub price_refresh_minutes: u64,
+    pub problem_reports: bool, // keep a frame when a reading looks wrong (stays on this computer)
     // --- loot filter written from market prices --------------------------------
     pub filter_min_value: f64,
     pub filter_min_unit: String,
@@ -104,6 +105,7 @@ impl Default for Config {
             show_ground_badges: true,
             stash_borders: true,
             price_refresh_minutes: 60,
+            problem_reports: true,
             filter_min_value: 1.0,
             filter_min_unit: "ex".into(),
             filter_auto: true,

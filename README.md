@@ -43,7 +43,7 @@ Other commands:
 .\run.ps1 --stash-scan frame.png                   # recognise the stash/inventory items of a snapshot
 .\run.ps1 -Python                                  # the older Python build
 .\run.ps1 --record                                 # also save what it saw and decided to ~/.lootlens/recordings (game window only, newest 300)
-cd rust; cargo test --release                      # 112 tests
+cd rust; cargo test --release                      # 119 tests
 ```
 
 ## What it does
@@ -97,6 +97,16 @@ cd rust; cargo test --release                      # 112 tests
 - **Read-only.** No memory reading, no injected input, no packet capture. Only screen pixels, `Client.txt`,
   and the clipboard after *you* press Ctrl+C. The overlay is excluded from screen capture, so OCR never reads its
   own badges (this also hides it from OBS; `--no-exclude` shows it).
+
+### Problem reports
+
+While you play, LootLens notices readings that are probably wrong and keeps the evidence in
+`~/.lootlens/reports/<session>/`: `report.md` (what, when, where), the frame, an exact crop and every line it read.
+It looks for: names that are almost an item, stack sizes that were lost or changed, tooltips without a price for 5 s,
+unread modifiers and stash numbers, and Ctrl+C text that differs from what was read from the screen. A problem is
+reported once per session, at most 40 per session; the oldest pictures go when the folder passes 200 MB. Nothing is sent
+anywhere, and windows over the game are blanked. Switch: Options > Settings > Problem reports (`problem_reports`).
+`lootlens --problems IMAGE...` shows what would be flagged in saved frames.
 
 ## Configuration
 

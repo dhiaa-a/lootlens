@@ -25,6 +25,7 @@ mod options;
 mod overlay;
 mod pipeline;
 mod prices;
+mod problems;
 mod recorder;
 mod shared;
 mod smart;
@@ -90,6 +91,29 @@ fn scan_image(path: &str, cfg: &Config) -> Result<()> {
             .unwrap_or_else(|| "-".into());
         println!("  [{:?}/{:?}] {:>5} x {:<30} score {:5.1} {:>10}  @({},{})  ocr={:?}",
                  d.kind, d.style, d.qty, d.name, d.score, val, d.line.x, d.line.y, d.line.text);
+    }
+    Ok(())
+}
+
+/// `--problems IMAGE...`: what the problem reports would flag in saved frames.
+fn problems_cli(files: &[String], cfg: &Config) -> Result<()> {
+    WindowsOcr::init_thread();
+    let prices = PriceBook::new(util::app_dir().join("cache"), &cfg.league);
+    prices.refresh(cfg.price_refresh_minutes as f64 * 60.0, false);
+    let data = trade::load_trade_data(trade::TradeClient::new("").agent()).ok();
+    let pipe = Pipeline::new(WindowsOcr::new("en-US")?, ItemMatcher::new(&prices.names(), cfg.min_match_score), cfg.masks.clone());
+    let mut judge = problems::Judge::default();
+    for f in files {
+        let (bgra, w, h) = pipeline::load_bgra(f)?;
+        let fr = pipe.process(&bgra, w, h);
+        let frame = shared::FullFrame { data: bgra, w, h };
+        let t = std::time::Instant::now();
+        let mut signs = if fr.market { vec![] } else { judge.in_frame(&frame, &fr, &pipe.matcher, &|s| data.as_ref().and_then(|d| d.find_base(s))) };
+        let ms = t.elapsed().as_secs_f64() * 1000.0;
+        signs.extend(problems::unpriced_tooltip(&fr.lines).filter(|_| !fr.market));
+        for s in signs {
+            println!("{} ({ms:.0} ms) {}: {}", std::path::Path::new(f).file_name().unwrap_or_default().to_string_lossy(), s.kind, s.what);
+        }
     }
     Ok(())
 }
@@ -238,6 +262,9 @@ fn main() -> Result<()> {
     let mut cfg = Config::load();
     if let Some(i) = args.iter().position(|a| a == "--scan") {
         return scan_image(args.get(i + 1).map(String::as_str).unwrap_or("frame.png"), &cfg);
+    }
+    if let Some(i) = args.iter().position(|a| a == "--problems") {
+        return problems_cli(&args[i + 1..], &cfg);
     }
     if let Some(i) = args.iter().position(|a| a == "--stash-scan") {
         return stash_scan_cli(args.get(i + 1).map(String::as_str).unwrap_or("frame.png"), &cfg);
