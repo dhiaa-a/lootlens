@@ -24,6 +24,7 @@ use crate::config::{Config, Rates, fmt_threshold};
 use crate::draw::{Canvas, Color, Fonts, Icon, Rect};
 use crate::follower::ShownItem;
 use crate::shared::Shared;
+use crate::smart::Confidence;
 use crate::smooth::{BadgeSmoother, SmoothInput};
 use crate::trade::LookupState;
 use crate::util::{now_s, unix_now};
@@ -249,7 +250,34 @@ impl Painter<'_> {
         match &card.state {
             LookupState::Pending => rows.push(("looking up listings…".into(), F_SMALL, false, DIM, 3.0)),
             LookupState::Failed(e) => rows.push((e.clone(), F_SMALL, false, DOWN, 3.0)),
-            LookupState::NoListings => rows.push(("no listings found".into(), F_SMALL, false, DIM, 3.0)),
+            LookupState::NoListings => {
+                rows.push(("no listings found".into(), F_SMALL, false, DIM, 3.0));
+                rows.extend(card.caution.iter().map(|c| (format!("⚠ {c}"), F_SMALL, false, WARN, 2.0)));
+            }
+            LookupState::Ready if card.smart.is_some() => {
+                let s = card.smart.as_ref().unwrap();
+                rows.push((format!("{} {}", if s.at_least { "at least" } else { "about" }, fmt(card.avg_ex)), F_MAIN, true, tier_color(card.avg_ex, self.rates.exalted), 3.0));
+                rows.push((format!("sells fast {}  ·  up to {}", fmt(card.low_ex), fmt(card.high_ex)), F_SMALL, false, WHITE, 1.0));
+                let (word, col) = match s.confidence {
+                    Confidence::High => ("good match", UP),
+                    Confidence::Medium => ("fair match", WHITE),
+                    Confidence::Low => ("rough guess", WARN),
+                };
+                rows.push((format!("{word}: {} of {} stats, {} listed", s.matched, s.of, card.total), F_SMALL, false, col, 1.0));
+                // what it was judged by, a few per line
+                let mut line = String::new();
+                for k in &s.keys {
+                    if !line.is_empty() && line.chars().count() + k.chars().count() > 44 {
+                        rows.push((std::mem::take(&mut line), F_SMALL, false, DIM, 1.0));
+                    }
+                    if !line.is_empty() {
+                        line += " · ";
+                    }
+                    line += k;
+                }
+                rows.push((line, F_SMALL, false, DIM, 1.0));
+                rows.extend(card.caution.iter().map(|c| (format!("⚠ {c}"), F_SMALL, false, WARN, 2.0)));
+            }
             LookupState::Ready => {
                 rows.push((format!("avg {}", fmt(card.avg_ex)), F_MAIN, true, tier_color(card.avg_ex, self.rates.exalted), 3.0));
                 rows.push((format!("low {}  ·  high {}", fmt(card.low_ex), fmt(card.high_ex)), F_SMALL, false, WHITE, 1.0));
@@ -527,6 +555,10 @@ pub fn render_samples(sh: &Shared, out: &std::path::Path) {
     card(13, 60.0, 450.0, LookupCard { title: "Heavy Belt · ilvl 81".into(), state: LookupState::Pending, ..Default::default() });
     card(14, 400.0, 450.0, LookupCard { title: "Gold Ring · ilvl 79".into(), state: LookupState::Failed("trade site rate limit: retry in 10s".into()), ..Default::default() });
     card(15, 760.0, 450.0, LookupCard { title: "Lapis Amulet · ilvl 70".into(), state: LookupState::NoListings, ..Default::default() });
+    let smart = |confidence, matched, at_least| Some(crate::smart::Estimate { confidence, matched, of: 5, sellers: 9, at_least,
+        keys: ["30% increased Movement Speed", "life 139", "elemental resistance 83", "chaos resistance 17", "armour 1200"].map(String::from).to_vec() });
+    card(16, 60.0, 600.0, LookupCard { title: "Monument Greaves · ilvl 78 · rare".into(), low_ex: 240.0, avg_ex: 420.0, high_ex: 900.0, total: 23, smart: smart(Confidence::High, 5, false), caution: vec![], ..base.clone() });
+    card(17, 560.0, 600.0, LookupCard { title: "Monument Greaves · ilvl 82 · rare".into(), low_ex: 12.0, avg_ex: 61.5, high_ex: 240.0, total: 38, smart: smart(Confidence::Low, 3, true), caution: vec![], ..base.clone() });
     drop(p);
     let mut raw = Vec::with_capacity((w * h * 4) as usize);
     for &q in px.iter() {

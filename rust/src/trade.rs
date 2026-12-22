@@ -273,9 +273,9 @@ impl Limiter {
         Self { rules: parse_rules(rules), sent: vec![], blocked_until: 0.0 }
     }
 
-    /// Seconds until another request is allowed.
+    /// Seconds until another request is allowed (never two within a second).
     fn wait(&self, now: f64) -> f64 {
-        let mut w = (self.blocked_until - now).max(0.0);
+        let mut w = (self.blocked_until - now).max(self.sent.last().map_or(0.0, |t| t + 1.0 - now)).max(0.0);
         for &(max, period) in &self.rules {
             let cap = max.saturating_sub(1).max(1);
             let recent: Vec<f64> = self.sent.iter().copied().filter(|t| now - t < period).collect();
@@ -307,6 +307,14 @@ impl Limiter {
     }
 }
 
+fn block_file(endpoint: &str) -> PathBuf {
+    cache_file(&format!("trade_block_{endpoint}.txt"))
+}
+
+fn saved_block(endpoint: &str) -> f64 {
+    std::fs::read_to_string(block_file(endpoint)).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0.0)
+}
+
 /// A lookup that would have to wait longer than this for the rate limit is refused instead.
 const MAX_WAIT_S: f64 = 8.0;
 
@@ -328,8 +336,8 @@ impl TradeClient {
         let ua = if contact.trim().is_empty() { "LootLens/0.3 (PoE2 price overlay)".to_string() } else { format!("LootLens/0.3 (PoE2 price overlay; {})", contact.trim()) };
         Self {
             agent: ureq::AgentBuilder::new().user_agent(&ua).timeout(Duration::from_secs(20)).build(),
-            search: Mutex::new(Limiter::new("5:10:60,15:60:300,30:300:1800")),
-            fetch: Mutex::new(Limiter::new("12:4:10,16:12:300,50:300:300")),
+            search: Mutex::new(Limiter { blocked_until: saved_block("search"), ..Limiter::new("5:10:60,15:60:300,30:300:1800") }),
+            fetch: Mutex::new(Limiter { blocked_until: saved_block("fetch"), ..Limiter::new("12:4:10,16:12:300,50:300:300") }),
             patient: false,
         }
     }
@@ -365,6 +373,11 @@ impl TradeClient {
             Err(ureq::Error::Status(429, resp)) => {
                 let wait = resp.header("Retry-After").and_then(|v| v.parse::<f64>().ok()).unwrap_or(60.0);
                 lim.blocked_until = unix_now() + wait;
+                // a restart must not run into the same block
+                let _ = std::fs::write(block_file(if body.is_some() { "search" } else { "fetch" }), format!("{}", lim.blocked_until));
+                let h = |n: &str| resp.header(n).unwrap_or("-").to_string();
+                log::warn!("trade site 429 ({}): rules {} state {} retry after {wait}; sent by us {:?}", h("X-Rate-Limit-Policy"), h("X-Rate-Limit-Ip"), h("X-Rate-Limit-Ip-State"),
+                    lim.sent.iter().map(|t| (unix_now() - t).round()).collect::<Vec<_>>());
                 bail!("trade site limit reached: next lookup in {wait:.0} s")
             }
             Err(ureq::Error::Status(c, resp)) => bail!("trade site answered HTTP {c}: {}", resp.into_string().unwrap_or_default().chars().take(160).collect::<String>()),
@@ -420,6 +433,7 @@ impl TradeClient {
         let fixed = keys.len() - loose;
         const ENOUGH: u32 = 4;
         let mut best: Option<(Found, usize)> = None;
+        let mut closest: Option<Found> = None; // the few that match on everything
         let mut need = loose;
         for step in 0..4 {
             let slack = if step == 0 { 0.9 } else { 0.8 };
@@ -430,6 +444,9 @@ impl TradeClient {
             }
             let total = found.total;
             if total > 0 {
+                if let Some((f, _)) = best.take().filter(|b| b.1 == loose && need < loose) {
+                    closest = Some(f);
+                }
                 best = Some((found, need));
             }
             if total >= ENOUGH || (step > 0 && fixed + need <= 1) || (step > 0 && need == 0) {
@@ -444,22 +461,33 @@ impl TradeClient {
         let Some((found, need)) = best else {
             card.state = LookupState::NoListings;
             card.caution.push("rare combination: nothing comparable is listed".into());
-            card.smart = Some(Estimate { confidence: Confidence::Low, matched: 0, of: keys.len(), keys: labels, sellers: 0 });
+            card.smart = Some(Estimate { confidence: Confidence::Low, matched: 0, of: keys.len(), keys: labels, sellers: 0, at_least: true });
             return Ok(card);
         };
-        let rows: Vec<(f64, String)> = self.listings(&found)?.iter()
-            .filter_map(|r| Some((price_of(r, to_ex)?, r["listing"]["account"]["name"].as_str().unwrap_or("?").to_string()))).collect();
+        let priced = |f: &Found| -> Result<Vec<(f64, String)>> {
+            Ok(self.listings(f)?.iter().filter_map(|r| Some((price_of(r, to_ex)?, r["listing"]["account"]["name"].as_str().unwrap_or("?").to_string()))).collect())
+        };
+        let rows = priced(&found)?;
         card.total = found.total;
         card.sampled = rows.len() as u32;
-        let Some((ex, lo, hi, sellers)) = smart::estimate(&rows) else {
+        let Some((mut ex, lo, mut hi, sellers)) = smart::estimate(&rows) else {
             card.state = LookupState::Failed("comparable listings had no usable prices".into());
             return Ok(card);
         };
+        let matched = fixed + need;
+        // Items missing one of the modifiers set a floor; the few that have them all set a ceiling.
+        let ceiling = match &closest {
+            Some(f) => smart::estimate(&priced(f)?).map(|e| e.1).filter(|c| *c > ex),
+            None => None,
+        };
+        if let Some(c) = ceiling {
+            ex = (ex * c).sqrt();
+            hi = c;
+        }
         (card.low_ex, card.avg_ex, card.high_ex) = (lo, ex, hi);
         card.state = LookupState::Ready;
-        let matched = fixed + need;
         let confidence = smart::confidence(matched, keys.len(), found.total.min(sellers as u32 * 3), lo, hi);
-        card.smart = Some(Estimate { confidence, matched, of: keys.len(), keys: labels, sellers });
+        card.smart = Some(Estimate { confidence, matched, of: keys.len(), keys: labels, sellers, at_least: matched < keys.len() && ceiling.is_none() });
         Ok(card)
     }
 }
@@ -474,6 +502,7 @@ pub struct LookupReq {
     pub key: String,
     pub title: String,
     pub query: Lookup,
+    pub copied: bool, // asked for with Ctrl+C: also report in the HUD
 }
 
 pub enum Lookup {
@@ -522,6 +551,15 @@ pub fn lookup_worker(sh: Arc<Shared>, rx: Receiver<LookupReq>) {
             LookupCard { title: req.title.clone(), state: LookupState::Failed(e.to_string()), ..Default::default() }
         });
         log::info!("lookup done: {} {:?} total {} avg {:.2} ex {:?}", card.title, card.state, card.total, card.avg_ex, card.smart);
+        if req.copied {
+            let f = |ex: f64| sh.prices.format_ex(ex, &sh.cfg.read().display_unit);
+            let line = match (&card.state, &card.smart) {
+                (LookupState::Ready, Some(s)) => format!("{}: {} {}", card.title, if s.at_least { "at least" } else { "about" }, f(card.avg_ex)),
+                (LookupState::Failed(e), _) => format!("{}: {e}", card.title),
+                _ => format!("{}: nothing comparable is listed", card.title),
+            };
+            sh.hud.lock().clip = Some((line, unix_now()));
+        }
         sh.lookups.lock().insert(req.key, LookupEntry { card, at: Instant::now() });
     }
 }
@@ -615,7 +653,7 @@ mod tests {
     fn requests_stay_inside_every_stated_limit() {
         let mut l = Limiter::new("5:10:60,30:300:1800");
         for i in 0..4 {
-            assert_eq!(l.wait(i as f64), 0.0);
+            assert_eq!(l.wait(i as f64), 0.0, "{i}");
             l.record(i as f64);
         }
         assert!((l.wait(4.0) - 6.0).abs() < 1e-9); // the fifth waits for the first to leave the 10 s window

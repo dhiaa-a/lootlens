@@ -10,6 +10,7 @@ use std::sync::LazyLock;
 
 use crate::matcher::is_property_line;
 use crate::ocr::OcrLine;
+use crate::smart::{self, GearText};
 use crate::style::{Rarity, Rgb, label_colors, rarity_from_color};
 use crate::trade::{LookupQuery, TradeData};
 
@@ -29,6 +30,7 @@ pub struct TooltipItem {
     pub right: i32,
     pub top: i32,
     pub bottom: i32,
+    pub gear: Option<GearText>, // rare items: everything readable, for smart pricing
 }
 
 fn is_blue(fg: Rgb) -> bool {
@@ -109,15 +111,52 @@ fn analyze_at(ai: usize, lines: &[OcrLine], bgra: &[u8], w: i32, h: i32, data: &
             }
         }
     }
+    let mut gear = None;
+    if rarity == Rarity::Rare {
+        let (g, unread) = read_rare(chain, header, anchor, &base, ilvl, data, |l| label_colors(bgra, w, h, l.x, l.y, l.w, l.h).is_some_and(|c| is_blue(c.1)));
+        unmatched = unread;
+        gear = g;
+    }
     Some(TooltipItem {
-        base, rarity, ilvl, mods, unmatched_mods: unmatched, header: header.clone(),
+        gear, base, rarity, ilvl, mods, unmatched_mods: unmatched, header: header.clone(),
         left: chain.iter().map(|l| l.x).min()?, right: chain.iter().map(|l| l.x + l.w).max()?,
         top: chain.iter().map(|l| l.y).min()?, bottom: chain.iter().map(|l| l.y + l.h).max()?,
     })
 }
 
+/// A rare's tooltip: name, base type, class ("Boots"), properties ("Armour: 120"), then modifiers.
+/// Returns what was read and how many modifier lines were not understood.
+fn read_rare(chain: &[&OcrLine], header: &OcrLine, anchor: &OcrLine, base: &str, ilvl: Option<i32>, data: &TradeData, blue: impl Fn(&OcrLine) -> bool) -> (Option<GearText>, usize) {
+    let at = chain.iter().position(|l| std::ptr::eq(*l, header)).unwrap_or(0);
+    let mut g = GearText { base: base.into(), rarity: "Rare".into(), ilvl, name: if at > 0 { chain[0].text.clone() } else { String::new() }, ..Default::default() };
+    let mut unread = 0;
+    for l in chain[at + 1..].iter().filter(|l| !std::ptr::eq(**l, anchor)) {
+        let t = l.text.trim();
+        if g.class.is_empty() && !t.contains(|c: char| c.is_ascii_digit() || c == ':') && t.split(' ').count() <= 3 && smart::category(t).is_some() {
+            g.class = t.to_string();
+        } else if t.eq_ignore_ascii_case("corrupted") {
+            g.corrupted = true;
+        } else if let Some((k, v)) = t.split_once(':') {
+            let v = v.trim().to_string();
+            if k.starts_with("Quality") {
+                g.quality = v.chars().filter(char::is_ascii_digit).collect::<String>().parse().unwrap_or(0.0);
+            } else {
+                g.props.push((k.trim().to_string(), v));
+            }
+        } else if data.match_stat(t).is_some() {
+            g.mods.push(t.to_string());
+        } else if blue(l) {
+            unread += 1;
+        }
+    }
+    if g.class.is_empty() {
+        g.class = base.to_string(); // "Sapphire Ring", "Heavy Belt": the base type names its class
+    }
+    (smart::category(&g.class).is_some().then_some(g), unread)
+}
+
 impl TooltipItem {
-    /// Only normal (base) and magic items are looked up; rares need full mod evaluation.
+    /// Normal (base) and magic items are compared with listings of the same base; rares go through `gear`.
     pub fn query(&self, ilvl_window: i32) -> Option<LookupQuery> {
         let rarity = match self.rarity {
             Rarity::Normal => "normal",
@@ -242,9 +281,27 @@ mod tests {
     #[test]
     fn rare_and_unique_are_not_looked_up() {
         let (lines, img, w, h) = tooltip("Heavy Belt", [255, 255, 119], &[]);
-        assert!(analyze(&lines, &img, w, h, &data()).unwrap().query(2).is_none());
+        let t = analyze(&lines, &img, w, h, &data()).unwrap();
+        assert!(t.query(2).is_none() && t.gear.is_some());
         let (lines, img, w, h) = tooltip("Heavy Belt", [175, 96, 37], &[]);
         assert!(analyze(&lines, &img, w, h, &data()).unwrap().query(2).is_none());
+    }
+
+    #[test]
+    fn rare_tooltip_is_read_for_smart_pricing() {
+        const GREY: [u8; 3] = [127, 127, 127];
+        const BLUE: [u8; 3] = [136, 136, 255];
+        const YELLOW: [u8; 3] = [255, 255, 119];
+        let spec: Vec<(OcrLine, [u8; 3])> = [("Gale Snare", YELLOW), ("Heavy Belt", YELLOW), ("Belt", GREY), ("Quality: +12%", GREY), ("Requires: Level 40", GREY), ("Item Level: 81", GREY),
+            ("Has 2 Charm Slots", BLUE), ("+60 to maximum Life", BLUE), ("+31% to Fire Resistance", BLUE), ("+7 to Something Unreadable Here", BLUE)]
+            .iter().enumerate().map(|(i, (t, c))| { let wd = 20 + t.len() as i32 * 9; (OcrLine::new(t, 500 - wd / 2, 100 + 30 * i as i32, wd, 22), *c) }).collect();
+        let (img, w, h) = frame(&spec);
+        let lines: Vec<OcrLine> = spec.into_iter().map(|s| s.0).collect();
+        let t = analyze(&lines, &img, w, h, &data()).unwrap();
+        let g = t.gear.unwrap();
+        assert_eq!((g.name.as_str(), g.base.as_str(), g.class.as_str(), g.ilvl, g.quality), ("Gale Snare", "Heavy Belt", "Belt", Some(81), 12.0));
+        assert_eq!((g.mods.len(), t.unmatched_mods), (3, 1), "{:?}", g.mods);
+        assert!(g.same_as("rare|Heavy Belt|81|gale snore") && !g.same_as("rare|Heavy Belt|82|gale snare") && !g.same_as("rare|Heavy Belt|81|doom lash"));
     }
 
     #[test]

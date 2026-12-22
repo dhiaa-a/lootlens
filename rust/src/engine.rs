@@ -23,7 +23,7 @@ use crate::shared::{FullFrame, GameWin, Marks, Shared};
 use crate::stash::IconLib;
 use crate::tracker::{DropEvent, DropTracker};
 use crate::util::{app_dir, now_s, unix_now};
-use crate::trade::{LOOKUP_ID, LookupCard, LookupEntry, LookupReq, LookupState, is_fresh};
+use crate::trade::{LOOKUP_ID, Lookup, LookupCard, LookupEntry, LookupReq, LookupState, is_fresh};
 use crate::valuation::{PayKind, Payload, value_label};
 use crate::win;
 
@@ -233,7 +233,19 @@ pub fn scanner_thread(sh: Arc<Shared>) {
         let seq = win::clipboard_seq();
         if seq != clip_seq {
             clip_seq = seq;
-            if let Some(item) = win::clipboard_text().and_then(|t| parse_item_text(&t)) {
+            let text = win::clipboard_text().unwrap_or_default();
+            let rare = crate::smart::parse_gear(&text).filter(|g| g.rarity == "Rare" && cfg.lookup_enabled && crate::smart::category(&g.class).is_some());
+            if let Some(g) = rare {
+                // the copied text is exact, so it replaces whatever was read from the tooltip
+                let (key, title) = (g.key(), g.title());
+                let mut cards = sh.lookups.lock();
+                cards.retain(|k, _| !g.same_as(k));
+                cards.insert(key.clone(), LookupEntry { card: LookupCard { title: title.clone(), state: LookupState::Pending, ..Default::default() }, at: Instant::now() });
+                drop(cards);
+                sh.hud.lock().clip = Some((format!("{}: looking for comparable items...", g.name), unix_now()));
+                log::info!("smart price requested (Ctrl+C): {key}");
+                let _ = sh.lookup_tx.send(LookupReq { key, title, query: Lookup::Smart(Box::new(g)), copied: true });
+            } else if let Some(item) = parse_item_text(&text) {
                 sh.hud.lock().clip = Some((clip_line(&sh, &item, &cfg.display_unit), unix_now()));
             }
         }
@@ -427,27 +439,34 @@ fn tooltip_item(
         let origin = sh.game.read().rect.map_or((0, 0), |r| (r.0, r.1));
         crate::tooltip::nearest(tips, ((cx - origin.0) as f32, (cy - origin.1) as f32))
     });
-    let query = tip.as_ref().and_then(|t| t.query(cfg.lookup_ilvl_window));
-    let (Some(tip), Some(query)) = (tip, query) else {
+    let request = tip.as_ref().and_then(|t| match &t.gear {
+        Some(g) => {
+            // the same item under a slightly different reading keeps its card
+            let known = sh.lookups.lock().keys().find(|k| g.same_as(k)).cloned();
+            Some((known.unwrap_or_else(|| g.key()), g.title(), Lookup::Smart(Box::new(g.clone()))))
+        }
+        None => t.query(cfg.lookup_ilvl_window).map(|q| (q.key(), t.title(), Lookup::Listings(q))),
+    });
+    let (Some(tip), Some((key, mut title, query))) = (tip, request) else {
         *hover = None;
         return None;
     };
-    let key = query.key();
+    // a rare takes several searches out of a small allowance: be sure the player means it
+    let dwell = cfg.lookup_dwell_ms.max(if tip.gear.is_some() { 1000 } else { 0 });
     if hover.as_ref().is_none_or(|h| h.0 != key) {
         *hover = Some((key.clone(), Instant::now(), false));
     }
     let h = hover.as_mut().unwrap();
-    let mut title = tip.title();
     if tip.unmatched_mods > 0 {
         title += &format!(" ({} unread)", tip.unmatched_mods);
     }
-    if !h.2 && h.1.elapsed() >= Duration::from_millis(cfg.lookup_dwell_ms) {
+    if !h.2 && h.1.elapsed() >= Duration::from_millis(dwell) {
         h.2 = true;
         let cached = sh.lookups.lock().get(&key).is_some_and(is_fresh);
         if !cached {
             sh.lookups.lock().insert(key.clone(), LookupEntry { card: LookupCard { title: title.clone(), state: LookupState::Pending, ..Default::default() }, at: Instant::now() });
             log::info!("lookup requested: {key}");
-            let _ = sh.lookup_tx.send(LookupReq { key: key.clone(), title: title.clone(), query: crate::trade::Lookup::Listings(query) });
+            let _ = sh.lookup_tx.send(LookupReq { key: key.clone(), title: title.clone(), query, copied: false });
         }
     }
     let mut card = sh.lookups.lock().get(&key).map(|e| e.card.clone())?;

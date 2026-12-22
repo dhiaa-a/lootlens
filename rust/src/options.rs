@@ -141,7 +141,7 @@ fn settings_tab(ui: &mut egui::Ui, ctx: &egui::Context, sh: &Shared, flag: &Atom
         changed |= ui.checkbox(&mut c.stash_borders, "outline valuable items in stash / inventory").changed();
         ui.end_row();
         ui.label("Item lookup");
-        changed |= ui.checkbox(&mut c.lookup_enabled, "base & magic items via trade site").changed();
+        changed |= ui.checkbox(&mut c.lookup_enabled, "hover prices for gear (bases, magic, rares) from the trade site").changed();
         ui.end_row();
         ui.label("Lookup delay (ms)");
         changed |= ui.add(egui::DragValue::new(&mut c.lookup_dwell_ms).range(200..=5000).speed(20)).changed();

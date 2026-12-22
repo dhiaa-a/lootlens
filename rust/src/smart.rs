@@ -46,8 +46,20 @@ pub struct GearText {
 }
 
 impl GearText {
+    /// Identifies the item without its modifiers, so a misread digit does not start a new search.
     pub fn key(&self) -> String {
-        format!("smart|{}|{}|{:?}|{}", self.class, self.base, self.ilvl, self.mods.join(";"))
+        format!("rare|{}|{}|{}", self.base, self.ilvl.unwrap_or(0), crate::matcher::normalize(&self.name))
+    }
+
+    /// Is `key` the same item, allowing for a slightly different reading of its name?
+    pub fn same_as(&self, key: &str) -> bool {
+        let own = self.key();
+        let (Some((a, name_a)), Some((b, name_b))) = (own.rsplit_once('|'), key.rsplit_once('|')) else { return false };
+        a == b && crate::matcher::ratio100(name_a, name_b) >= 80.0
+    }
+
+    pub fn title(&self) -> String {
+        format!("{}{} · rare", self.base, self.ilvl.map(|i| format!(" · ilvl {i}")).unwrap_or_default())
     }
 }
 
@@ -323,6 +335,7 @@ pub struct Estimate {
     pub of: usize,
     pub keys: Vec<String>,
     pub sellers: usize,
+    pub at_least: bool, // comparables lack something this item has: it should be worth more
 }
 
 /// (price in exalted, seller) of the cheapest listings -> (estimate, low, high, sellers).
