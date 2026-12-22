@@ -177,6 +177,7 @@ pub fn scanner_thread(sh: Arc<Shared>) {
     let mut clip_seq = win::clipboard_seq();
     let mut scan_n = 0u64;
     let mut market_seen: Option<Instant> = None;
+    let mut was_covered: Vec<win::Rect4> = vec![];
     let mut recorder = crate::recorder::Recorder::from_args();
     let mut hover: Option<(String, Instant, bool)> = None; // tooltip key, since when, lookup requested
     let csv_path = app_dir().join("drops.csv");
@@ -269,6 +270,7 @@ pub fn scanner_thread(sh: Arc<Shared>) {
         }
 
         // --- grab a full frame from the capture thread, OCR it ---------------------------
+        let before = hwnd.map(win::windows_over).unwrap_or_default();
         sh.full_req.store(true, Ordering::Release);
         let deadline = Instant::now() + Duration::from_millis(800);
         let frame = loop {
@@ -280,11 +282,23 @@ pub fn scanner_thread(sh: Arc<Shared>) {
             }
             std::thread::sleep(Duration::from_millis(4));
         };
-        let Some(frame) = frame else {
+        let Some(mut frame) = frame else {
             sh.hud.lock().status = "no frames from the game (capture failed?)".into();
             std::thread::sleep(Duration::from_millis(300));
             continue;
         };
+        // Windows over the game are not the game, least of all our options window with its list of item names.
+        // (Their places before and after the capture, in case one is being dragged.)
+        let origin = rect.map_or((0, 0), |r| (r.0, r.1));
+        let after = hwnd.map(win::windows_over).unwrap_or_default();
+        let mut covered: Vec<win::Rect4> = before.into_iter().chain(after)
+            .filter_map(|r| blank(&mut frame, (r.0 - origin.0, r.1 - origin.1, r.2, r.3))).collect();
+        covered.sort();
+        covered.dedup();
+        if covered != was_covered {
+            log::info!("windows over the game, not read: {covered:?}");
+            was_covered = covered.clone();
+        }
         tracker.set_frame_height(frame.h as f64);
         let fr = pipe.process(&frame.data, frame.w, frame.h);
         if sh.snap_req.swap(false, Ordering::AcqRel) {
@@ -313,6 +327,9 @@ pub fn scanner_thread(sh: Arc<Shared>) {
         // --- stash / inventory value borders ---------------------------------------------------
         scan_n += 1;
         if !cfg.stash_borders {
+            *sh.marks.lock() = Marks::default();
+        } else if crate::stash::layout(frame.w, frame.h).iter().any(|g| covered.iter().any(|r| overlaps(*r, g.x, g.y, g.cell * g.cols as f32, g.cell * g.rows as f32))) {
+            // hidden cells would look like items that were taken out
             *sh.marks.lock() = Marks::default();
         } else if scan_n % 2 == 0 {
             let stash_titled = fr.lines.iter().any(|l| l.x + l.w < frame.w / 3 && l.y < frame.h / 9 && l.text.to_uppercase().ends_with("TASH"));
@@ -412,6 +429,7 @@ pub fn scanner_thread(sh: Arc<Shared>) {
             .tracks
             .iter()
             .filter(|t| t.kind != Kind::Hover || Some(t.id) == shown)
+            .filter(|t| !covered.iter().any(|r| overlaps(*r, t.x as f32, t.y as f32, t.w as f32, t.h as f32)))
             .filter(|t| t.tpl.is_some() && t.payload.as_ref().is_some_and(|p| p.kind != PayKind::Gold))
             .map(|t| {
                 let mut it = FollowItem::new(t.id, t.x, t.y, t.w, t.h, t.tpl.clone(), t.payload.clone().map(Arc::new), t.kind == Kind::Hover);
@@ -485,6 +503,23 @@ fn hovered_track(tracks: &[crate::tracker::Track], cursor: (f64, f64), now: f64)
     };
     tracks.iter().filter(|t| t.kind == Kind::Hover && t.payload.is_some())
         .min_by(|a, b| key(a).partial_cmp(&key(b)).unwrap()).map(|t| t.id)
+}
+
+fn overlaps(r: win::Rect4, x: f32, y: f32, w: f32, h: f32) -> bool {
+    x < (r.0 + r.2) as f32 && x + w > r.0 as f32 && y < (r.1 + r.3) as f32 && y + h > r.1 as f32
+}
+
+/// Paint a rectangle (frame pixels) black. Returns the part inside the frame, if any.
+fn blank(f: &mut FullFrame, r: win::Rect4) -> Option<win::Rect4> {
+    let (x0, y0) = (r.0.clamp(0, f.w), r.1.clamp(0, f.h));
+    let (x1, y1) = ((r.0 + r.2).clamp(0, f.w), (r.1 + r.3).clamp(0, f.h));
+    if x0 >= x1 || y0 >= y1 {
+        return None;
+    }
+    for y in y0..y1 {
+        f.data[((y * f.w + x0) * 4) as usize..((y * f.w + x1) * 4) as usize].fill(0);
+    }
+    Some((x0, y0, x1 - x0, y1 - y0))
 }
 
 /// Hovered base/magic item -> trade lookup card, anchored to the tooltip header.
@@ -639,6 +674,16 @@ mod tests {
             t.track_mut(id.unwrap()).unwrap().payload = Some(p);
         }
         t
+    }
+
+    #[test]
+    fn windows_over_the_game_are_blanked() {
+        let mut f = FullFrame { data: vec![9; 10 * 6 * 4], w: 10, h: 6 };
+        assert_eq!(blank(&mut f, (7, -3, 20, 5)), Some((7, 0, 3, 2))); // hangs over the corner
+        assert_eq!(f.data.iter().filter(|b| **b == 0).count(), 3 * 2 * 4);
+        assert_eq!((f.data[(10 + 7) * 4], f.data[(10 + 6) * 4]), (0, 9));
+        assert_eq!(blank(&mut f, (2560, 0, 700, 640)), None); // on the other monitor
+        assert!(overlaps((7, 0, 3, 2), 5.0, 1.0, 3.0, 3.0) && !overlaps((7, 0, 3, 2), 5.0, 1.0, 2.0, 3.0));
     }
 
     #[test]

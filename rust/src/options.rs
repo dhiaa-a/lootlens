@@ -60,7 +60,7 @@ impl OptionsHost {
         let (sh, flag, tab, pui) = (self.sh.clone(), self.show_options.clone(), self.tab.clone(), self.prices_ui.clone());
         ctx.show_viewport_deferred(
             egui::ViewportId::from_hash_of("lootlens-options"),
-            egui::ViewportBuilder::default().with_title("LootLens options").with_inner_size([700.0, 640.0]).with_always_on_top(),
+            egui::ViewportBuilder::default().with_title(crate::win::OPTIONS_TITLE).with_inner_size([700.0, 640.0]).with_always_on_top(),
             move |ctx, _class| {
                 let mut c = sh.cfg.read().clone();
                 let mut changed = false;

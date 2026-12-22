@@ -215,3 +215,7 @@ check suggest screen reading at the least. Memory reading can't be ruled out, an
 - Checked with two real searches (same rolls, 107 evasion / 30 dexterity): corrupted Foxshade with 4 sockets at least 9 div (8 listed; the game's market showed 9-10 div), plain Foxshade 1 ex (650 listed).
 - The tooltip does not print the socket count, only Ctrl+C does. Sockets are drawn on the hovered item as rings; counting them there needs more samples (filled sockets, neighbouring items).
 - Charms, flasks, relics and tablets have no class line that is recognised, so without "Item Level" they keep the poe.ninja price.
+
+### Windows over the game (2026-12-22)
+- With the options window open, its Stash tab was read as loot (snapshot 164113: four items priced). While that window has the focus, any other window over the game was read too.
+  Ordinary windows above the game are now blanked before anything is read, and the stash/inventory scan pauses while one covers a grid. Layered and click-through windows are left alone: they are overlays, often invisible and screen-sized.

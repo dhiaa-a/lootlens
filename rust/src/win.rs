@@ -10,6 +10,7 @@ use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 
 pub type Rect4 = (i32, i32, i32, i32); // left, top, width, height
@@ -59,6 +60,44 @@ pub fn find_window(title: &str) -> Option<isize> {
         BOOL(1)
     }
     let mut ctx = Ctx { title: title.to_string(), by_class: title.starts_with("Path of Exile"), found: None };
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
+    }
+    ctx.found
+}
+
+pub const OPTIONS_TITLE: &str = "LootLens options";
+
+/// Ordinary windows lying over the game, our options window among them (screen rectangles, frame included).
+/// Click-through and layered windows are left out: those are overlays, often invisible and as large as the screen.
+pub fn windows_over(game: isize) -> Vec<Rect4> {
+    struct Ctx {
+        game: isize,
+        found: Vec<Rect4>,
+    }
+    unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL {
+        let ctx = unsafe { &mut *(lp.0 as *mut Ctx) };
+        if h.0 as isize == ctx.game {
+            return BOOL(0); // windows come from top to bottom: the rest is behind the game
+        }
+        unsafe {
+            if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
+                return BOOL(1);
+            }
+            let style = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+            let overlay = style & (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0;
+            // windows of suspended apps and other virtual desktops count as visible, but are not drawn
+            let mut cloaked = 0u32;
+            let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut c_void, 4);
+            let title = window_text(h);
+            let mut r = RECT::default();
+            if cloaked == 0 && !title.is_empty() && (!overlay || title == OPTIONS_TITLE) && GetWindowRect(h, &mut r).is_ok() && r.right - r.left > 20 && r.bottom - r.top > 20 {
+                ctx.found.push((r.left, r.top, r.right - r.left, r.bottom - r.top));
+            }
+        }
+        BOOL(1)
+    }
+    let mut ctx = Ctx { game, found: vec![] };
     unsafe {
         let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
     }
