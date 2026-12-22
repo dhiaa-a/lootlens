@@ -23,7 +23,7 @@ The overlay only appears while the game window is focused.
 |---|---|
 | `Ctrl+Alt+U` | cycle the price currency: Exalted → Chaos → Divine |
 | `Ctrl+Alt+M` | cycle the minimum value shown: everything → 1 ex → 10 ex → 50 ex → 1 div → 5 div → 20 div |
-| `Ctrl+Alt+K` | gear prices (bases, magic, rares via the trade site) on / off |
+| `Ctrl+Alt+K` | gear prices (bases, magic, rares, uniques via the trade site) on / off |
 | `Ctrl+Alt+[` `]` | badge motion lead −/+ 4 ms (if badges run ahead of or trail behind items) |
 | `Ctrl+Alt+O` | options window (exact thresholds, alerts, lookup settings, **Quit**) |
 | `Ctrl+Alt+L` | hide / show the overlay |
@@ -43,7 +43,7 @@ Other commands:
 .\run.ps1 --stash-scan frame.png                   # recognise the stash/inventory items of a snapshot
 .\run.ps1 -Python                                  # the older Python build
 .\run.ps1 --record                                 # also save what it saw and decided to ~/.lootlens/recordings (game window only, newest 300)
-cd rust; cargo test --release                      # 103 tests
+cd rust; cargo test --release                      # 107 tests
 ```
 
 ## What it does
@@ -92,6 +92,8 @@ cd rust; cargo test --release                      # 103 tests
   least as good, and relaxes the search step by step until there is something to compare with. The card shows an estimate, the price that sells
   fast, how many stats the comparables share, and what it was judged by. "At least" means the comparables lack something your item has.
   The trade site limits how much you may ask: about one or two rares per minute. LootLens paces itself and tells you when to wait.
+- **Uniques by version, not just by name**: corruption, sockets and how good the rolls are decide the search, next to the usual poe.ninja price.
+  The tooltip does not say how many sockets there are, so press `Ctrl+C` on corrupted gear to include them.
 - **Read-only.** No memory reading, no injected input, no packet capture. Only screen pixels, `Client.txt`,
   and the clipboard after *you* press Ctrl+C. The overlay is excluded from screen capture, so OCR never reads its
   own badges (this also hides it from OBS; `--no-exclude` shows it).

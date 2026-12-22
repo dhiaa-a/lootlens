@@ -288,6 +288,9 @@ impl Painter<'_> {
                 }
             }
         }
+        if let Some(u) = card.usual_ex {
+            rows.push((format!("any copy: {} (poe.ninja)", fmt(u)), F_SMALL, false, DIM, 2.0));
+        }
         let mut w = 0.0f32;
         let mut h = 10.0f32;
         for (t, sz, b, _, gap) in &rows {
@@ -545,7 +548,7 @@ pub fn render_samples(sh: &Shared, out: &std::path::Path) {
         p.cv.text(p.fonts, x as f32 + 20.0, y as f32, "Heavy Belt", 20.0, true, Color::rgb(200, 200, 200));
         p.lookup_card(&it, (x, y), &pay);
     };
-    let base = LookupCard { title: "Heavy Belt · ilvl 81".into(), smart: None, state: LookupState::Ready, low_ex: 1.0, avg_ex: 1.0, high_ex: 1.0, total: 3377, sampled: 10,
+    let base = LookupCard { title: "Heavy Belt · ilvl 81".into(), smart: None, usual_ex: None, state: LookupState::Ready, low_ex: 1.0, avg_ex: 1.0, high_ex: 1.0, total: 3377, sampled: 10,
                             caution: vec!["crowded (3377 listings): asking prices race to the bottom".into()], extra_l: 90.0, extra_r: 90.0 };
     card(10, 60.0, 290.0, base.clone());
     card(11, 400.0, 290.0, LookupCard { title: "Heavy Belt · ilvl 82 · magic, 2 mods".into(), low_ex: 12.0, avg_ex: 61.5, high_ex: 240.0, total: 38, sampled: 10,
@@ -559,6 +562,9 @@ pub fn render_samples(sh: &Shared, out: &std::path::Path) {
         keys: ["30% increased Movement Speed", "life 139", "elemental resistance 83", "chaos resistance 17", "armour 1200"].map(String::from).to_vec() });
     card(16, 60.0, 600.0, LookupCard { title: "Monument Greaves · ilvl 78 · rare".into(), low_ex: 240.0, avg_ex: 420.0, high_ex: 900.0, total: 23, smart: smart(Confidence::High, 5, false), caution: vec![], ..base.clone() });
     card(17, 560.0, 600.0, LookupCard { title: "Monument Greaves · ilvl 82 · rare".into(), low_ex: 12.0, avg_ex: 61.5, high_ex: 240.0, total: 38, smart: smart(Confidence::Low, 3, true), caution: vec![], ..base.clone() });
+    card(18, 980.0, 600.0, LookupCard { title: "Foxshade · corrupted · rolls 84%".into(), low_ex: 1494.0, avg_ex: 2690.0, high_ex: 2989.0, total: 8, usual_ex: Some(1.0),
+        caution: vec![], smart: Some(crate::smart::Estimate { confidence: Confidence::Low, matched: 2, of: 4,
+        keys: ["corrupted", "4 sockets", "+30 to Dexterity (100%)", "+107 to Evasion Rating (68%)"].map(String::from).to_vec(), sellers: 8, at_least: true }), ..base.clone() });
     drop(p);
     let mut raw = Vec::with_capacity((w * h * 4) as usize);
     for &q in px.iter() {

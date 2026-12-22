@@ -16,6 +16,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::config::Rates;
+use crate::matcher::{normalize, ratio100};
+use crate::uniques::{SpecMod, UniqueSpec};
 use crate::util::unix_now;
 
 const BASE: &str = "https://poe.ninja/poe2/api";
@@ -54,6 +56,7 @@ pub struct PriceEntry {
 #[derive(Default)]
 struct Inner {
     entries: HashMap<String, PriceEntry>,
+    uniques: Vec<UniqueSpec>, // every unique with its modifiers
     by_id: HashMap<String, f64>,
     rates: Rates,
     league: String,
@@ -260,6 +263,7 @@ impl PriceBook {
             }
         }
 
+        let mut uniques: Vec<UniqueSpec> = vec![];
         let mut by_base: HashMap<String, Vec<(String, f64, f64)>> = HashMap::new();
         let mut tablets: HashMap<String, Vec<f64>> = HashMap::new();
         for (cat, block) in data["items"].as_object().into_iter().flatten() {
@@ -275,6 +279,10 @@ impl PriceBook {
                     tablets.entry(base).or_default().push(val);
                     continue;
                 }
+                uniques.push(UniqueSpec {
+                    name: name.clone(), base: base.clone(), divine: val, listings,
+                    mods: ["implicitModifiers", "explicitModifiers"].iter().flat_map(|k| ln[*k].as_array().into_iter().flatten()).filter_map(SpecMod::parse).collect(),
+                });
                 put(PriceEntry {
                     name: name.clone(),
                     id: String::new(),
@@ -318,6 +326,7 @@ impl PriceBook {
 
         let mut g = self.inner.write();
         g.entries = entries;
+        g.uniques = uniques;
         g.by_id = by_id;
         g.icon_srcs = icon_srcs;
         if rates.exalted > 0.0 {
@@ -333,6 +342,14 @@ impl PriceBook {
     }
     pub fn get(&self, name: &str) -> Option<PriceEntry> {
         self.inner.read().entries.get(&name.to_lowercase()).cloned()
+    }
+    /// A unique by its (possibly slightly misread) name and its base type.
+    pub fn unique(&self, name: &str, base: &str) -> Option<UniqueSpec> {
+        let n = normalize(name);
+        let inner = self.inner.read();
+        inner.uniques.iter().filter(|u| u.base.eq_ignore_ascii_case(base))
+            .map(|u| (ratio100(&n, &normalize(&u.name)), u)).filter(|u| u.0 >= 85.0)
+            .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap().then(a.1.listings.partial_cmp(&b.1.listings).unwrap())).map(|u| u.1.clone())
     }
     pub fn rates(&self) -> Rates {
         self.inner.read().rates

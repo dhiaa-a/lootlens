@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 use crate::matcher::{normalize, ratio100};
 use crate::shared::Shared;
 use crate::smart::{self, Confidence, Estimate, GearText, Target};
+use crate::uniques;
 use crate::util::{app_dir, unix_now};
 
 pub const LOOKUP_ID: u64 = u64::MAX - 7; // follower id of the tooltip anchor
@@ -52,6 +53,7 @@ pub struct LookupCard {
     pub caution: Vec<String>,
     pub extra_l: f32, // tooltip panel extent beyond the tracked header box (px), so the card sits outside it
     pub extra_r: f32,
+    pub usual_ex: Option<f64>, // uniques: what poe.ninja says for the name
     pub smart: Option<Estimate>, // rare items: estimated from comparable listings (avg = the estimate)
 }
 
@@ -67,6 +69,7 @@ pub struct StatDef {
 pub struct TradeData {
     bases: Vec<(String, String, usize)>, // (normalised, canonical, word count)
     stats: Vec<StatDef>,
+    enchants: Vec<StatDef>,
 }
 
 static NUM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[+-]?\d+(?:\.\d+)?").unwrap());
@@ -91,7 +94,7 @@ impl TradeData {
                 }
             }
         }
-        let mut defs = Vec::new();
+        let (mut defs, mut enchants) = (Vec::new(), Vec::new());
         for g in stats["result"].as_array().into_iter().flatten() {
             let prio = match g["id"].as_str() {
                 Some("explicit") => 0,
@@ -99,16 +102,18 @@ impl TradeData {
                 Some("desecrated") => 2,
                 Some("fractured") => 3,
                 Some("crafted") => 4,
+                Some("enchant") => 5,
                 _ => continue,
             };
             for e in g["entries"].as_array().into_iter().flatten() {
                 if let (Some(id), Some(text)) = (e["id"].as_str(), e["text"].as_str()) {
                     let (norm, _) = stat_template(text);
-                    defs.push(StatDef { id: id.to_string(), nnums: text.matches('#').count(), norm, prio });
+                    let d = StatDef { id: id.to_string(), nnums: text.matches('#').count(), norm, prio };
+                    if prio == 5 { enchants.push(d) } else { defs.push(d) }
                 }
             }
         }
-        Self { bases: bases.into_iter().map(|(n, c)| { let k = n.split(' ').count(); (n, c, k) }).collect(), stats: defs }
+        Self { bases: bases.into_iter().map(|(n, c)| { let k = n.split(' ').count(); (n, c, k) }).collect(), stats: defs, enchants }
     }
 
     pub fn n_bases(&self) -> usize {
@@ -143,6 +148,18 @@ impl TradeData {
             }
         }
         best.map(|b| b.2.to_string())
+    }
+
+    /// Trade id of a modifier text. `local` picks the variant that changes the item itself, where the site has one.
+    pub fn stat_id(&self, text: &str, local: bool) -> Option<String> {
+        let own = local.then(|| format!("{} local", stat_template(text).0));
+        own.and_then(|n| self.stats.iter().find(|d| d.norm == n)).or_else(|| self.match_stat(text).map(|m| m.0)).map(|d| d.id.clone())
+    }
+
+    /// A corruption bonus: its trade id and numbers.
+    pub fn enchant(&self, line: &str) -> Option<(String, Vec<f64>)> {
+        let (norm, nums) = stat_template(line);
+        self.enchants.iter().find(|d| d.norm == norm).map(|d| (d.id.clone(), nums))
     }
 
     /// Best stat definition for one OCR'd mod line (None below the confidence threshold).
@@ -440,12 +457,36 @@ impl TradeClient {
         // what can be relaxed: ordinary stats ("at least k of n")
         let loose = keys.iter().filter(|k| !k.must && matches!(k.target, Target::Stat(_))).count();
         let fixed = keys.len() - loose;
+        let labels = keys.iter().map(|k| k.label.clone()).collect();
+        let next = |need: usize, total: u32| {
+            // give up one stat at a time (two when nothing at all matched)
+            (need > 0 && fixed + need > 1).then(|| need.saturating_sub(if total == 0 && need > 3 { 2 } else { 1 }))
+        };
+        self.compare(league, card, labels, fixed, loose, &|need| smart::body(cat, g.corrupted, &keys, need, 0.85), &next, skip, to_ex)
+    }
+
+    /// Estimate a unique from listings of the same version (see `uniques.rs`).
+    pub fn unique(&self, league: &str, g: &GearText, data: &TradeData, title: String, to_ex: &dyn Fn(f64, &str) -> Option<f64>) -> Result<LookupCard> {
+        let (mut labels, keys) = (uniques::fixed(g), uniques::keys(g, data));
+        let (fixed, loose) = (labels.len(), keys.len());
+        labels.extend(keys.iter().map(|k| k.label.clone()));
+        let card = LookupCard { title, caution: uniques::cautions(g), ..Default::default() };
+        // all rolls, then half of them, then any copy of this version
+        let next = |need: usize, _: u32| (need > 0).then(|| if need == loose { need / 2 } else { 0 });
+        self.compare(league, card, labels, fixed, loose, &|need| uniques::body(g, &keys, need), &next, "", to_ex)
+    }
+
+    /// Search with all `loose` conditions, loosen (`next`) until enough is listed, and estimate from that.
+    /// `labels` name the `fixed` and the loose conditions.
+    #[allow(clippy::too_many_arguments)]
+    fn compare(&self, league: &str, mut card: LookupCard, labels: Vec<String>, fixed: usize, loose: usize, body: &dyn Fn(usize) -> Value,
+               next: &dyn Fn(usize, u32) -> Option<usize>, skip: &str, to_ex: &dyn Fn(f64, &str) -> Option<f64>) -> Result<LookupCard> {
         const ENOUGH: u32 = 4;
         let mut best: Option<(Found, usize)> = None;
         let mut closest: Option<Found> = None; // the few that match on everything
         let mut need = loose;
         for _ in 0..3 {
-            let mut found = self.find(league, &smart::body(cat, g.corrupted, &keys, need, 0.85))?;
+            let mut found = self.find(league, &body(need))?;
             if found.ids.iter().any(|i| i == skip) {
                 found.ids.retain(|i| i != skip);
                 found.total -= 1;
@@ -457,17 +498,17 @@ impl TradeClient {
                 }
                 best = Some((found, need));
             }
-            if total >= ENOUGH || need == 0 || fixed + need <= 1 {
+            if total >= ENOUGH {
                 break;
             }
-            // give up one stat at a time (two when nothing at all matched)
-            need = need.saturating_sub(if total == 0 && need > 3 { 2 } else { 1 });
+            let Some(n) = next(need, total) else { break };
+            need = n;
         }
-        let labels = keys.iter().map(|k| k.label.clone()).collect();
+        let of = labels.len();
         let Some((found, need)) = best else {
             card.state = LookupState::NoListings;
-            card.caution.push("rare combination: nothing comparable is listed".into());
-            card.smart = Some(Estimate { confidence: Confidence::Low, matched: 0, of: keys.len(), keys: labels, sellers: 0, at_least: true });
+            card.caution.push("nothing comparable is listed".into());
+            card.smart = Some(Estimate { confidence: Confidence::Low, matched: 0, of, keys: labels, sellers: 0, at_least: true });
             return Ok(card);
         };
         let priced = |f: &Found| -> Result<Vec<(f64, String)>> {
@@ -492,8 +533,8 @@ impl TradeClient {
         }
         (card.low_ex, card.avg_ex, card.high_ex) = (lo, ex, hi);
         card.state = LookupState::Ready;
-        let confidence = smart::confidence(matched, keys.len(), found.total.min(sellers as u32 * 3), lo, hi);
-        card.smart = Some(Estimate { confidence, matched, of: keys.len(), keys: labels, sellers, at_least: matched < keys.len() && ceiling.is_none() });
+        let confidence = smart::confidence(matched, of, found.total.min(sellers as u32 * 3), lo, hi);
+        card.smart = Some(Estimate { confidence, matched, of, keys: labels, sellers, at_least: matched < of && ceiling.is_none() });
         Ok(card)
     }
 }
@@ -513,7 +554,7 @@ pub struct LookupReq {
 
 pub enum Lookup {
     Listings(LookupQuery), // same base, normal / magic
-    Smart(Box<GearText>),  // rare: find what is comparable
+    Smart(Box<GearText>),  // rare, unique: find what is comparable
 }
 
 pub struct LookupEntry {
@@ -550,6 +591,7 @@ pub fn lookup_worker(sh: Arc<Shared>, rx: Receiver<LookupReq>) {
         let league = sh.prices.league();
         let done = match &req.query {
             Lookup::Listings(q) => client.lookup(&league, q, req.title.clone(), &to_ex),
+            Lookup::Smart(g) if g.rarity == "Unique" => client.unique(&league, g, &data, req.title.clone(), &to_ex),
             Lookup::Smart(g) => client.smart(&league, g, &data, req.title.clone(), "", &to_ex),
         };
         let card = done.unwrap_or_else(|e| {

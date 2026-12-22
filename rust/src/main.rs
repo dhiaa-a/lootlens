@@ -37,6 +37,7 @@ mod trade;
 mod util;
 mod valuation;
 mod wealth;
+mod uniques;
 mod win;
 mod zones;
 
@@ -66,7 +67,15 @@ fn scan_image(path: &str, cfg: &Config) -> Result<()> {
     if let Ok(data) = trade::load_trade_data(trade::TradeClient::new(&cfg.lookup_contact).agent()) {
         for t in tooltip::analyze_all(&fr.lines, &bgra, w, h, &data) {
             println!("  TOOLTIP {} ({:?}), {} modifier lines not understood", t.title(), t.rarity, t.unmatched_mods);
-            if let Some(g) = &t.gear {
+            if let Some(mut g) = t.gear.clone().filter(|g| g.rarity == "Unique") {
+                if uniques::identify(&mut g, &prices) {
+                    println!("    {} = {}", uniques::title(&g), g.key());
+                    for r in &g.rolls {
+                        println!("    roll {:?} of {}..{}  {}", r.value, r.lo, r.hi, r.text);
+                    }
+                    println!("    search {}", uniques::body(&g, &uniques::keys(&g, &data), uniques::keys(&g, &data).len()));
+                }
+            } else if let Some(g) = &t.gear {
                 println!("    {g:?}");
                 for k in smart::keys(g, &data) {
                     println!("    compares {}{}", k.label, if k.must { " (required)" } else { "" });
@@ -191,7 +200,12 @@ fn smart_cli(cfg: &Config, file: Option<&str>, classes: Option<&str>) -> Result<
     let to_ex = |a: f64, c: &str| prices.currency_divine(c).map(|d| a * d * rates.exalted);
     let f = |ex: f64| prices.format_ex(ex, "exalted");
     if let Some(p) = file {
-        let g = smart::parse_gear(&std::fs::read_to_string(p)?).ok_or_else(|| anyhow::anyhow!("not a piece of gear"))?;
+        let mut g = smart::parse_gear(&std::fs::read_to_string(p)?).ok_or_else(|| anyhow::anyhow!("not a piece of gear"))?;
+        if g.rarity == "Unique" {
+            anyhow::ensure!(uniques::identify(&mut g, &prices), "unknown or unidentified unique");
+            println!("{:#?}", client.unique(&league, &g, &data, g.title(), &to_ex)?);
+            return Ok(());
+        }
         println!("{:#?}", client.smart(&league, &g, &data, g.name.clone(), "", &to_ex)?);
     }
     for class in classes.into_iter().flat_map(|c| c.split(',')) {

@@ -240,7 +240,10 @@ pub fn scanner_thread(sh: Arc<Shared>) {
         if seq != clip_seq {
             clip_seq = seq;
             let text = win::clipboard_text().unwrap_or_default();
-            let rare = crate::smart::parse_gear(&text).filter(|g| g.rarity == "Rare" && cfg.lookup_enabled && crate::smart::category(&g.class).is_some());
+            let rare = crate::smart::parse_gear(&text).filter(|_| cfg.lookup_enabled).and_then(|mut g| {
+                let known = if g.rarity == "Unique" { crate::uniques::identify(&mut g, &sh.prices) } else { g.rarity == "Rare" && crate::smart::category(&g.class).is_some() };
+                known.then_some(g)
+            });
             if let Some(g) = rare {
                 // the copied text is exact, so it replaces whatever was read from the tooltip
                 let (key, title) = (g.key(), g.title());
@@ -490,18 +493,24 @@ fn tooltip_item(
     hover: &mut Option<(String, Instant, bool)>,
 ) -> Option<FollowItem> {
     let data = if cfg.lookup_enabled { sh.trade.read().clone() } else { None };
-    let tip = data.as_ref().and_then(|d| {
+    let mut tip = data.as_ref().and_then(|d| {
         let tips = crate::tooltip::analyze_all(lines, &frame.data, frame.w, frame.h, d);
         // with two tooltips (hovered + equipped comparison) use the one next to the cursor
         let (cx, cy) = win::cursor_pos();
         let origin = sh.game.read().rect.map_or((0, 0), |r| (r.0, r.1));
         crate::tooltip::nearest(tips, ((cx - origin.0) as f32, (cy - origin.1) as f32))
     });
+    let mut usual_ex = None;
+    if let Some(t) = tip.as_mut().filter(|t| t.rarity == crate::style::Rarity::Unique) {
+        t.gear = t.gear.take().and_then(|mut g| crate::uniques::identify(&mut g, &sh.prices).then_some(g));
+        t.unmatched_mods = 0; // unread rolls are listed on the card
+        usual_ex = t.gear.as_ref().and_then(|g| sh.prices.unique(&g.name, &g.base)).map(|u| sh.prices.to_exalted(u.divine));
+    }
     let request = tip.as_ref().and_then(|t| match &t.gear {
         Some(g) => {
             // the same item under a slightly different reading keeps its card
             let mut known = sh.lookups.lock().keys().find(|k| g.same_as(k)).cloned();
-            if known.is_none() && g.name.is_empty() {
+            if known.is_none() && g.name.is_empty() && g.rarity == "Rare" {
                 // its name was missed this time: still the item hovered a moment ago
                 let stem = format!("rare|{}|", g.base);
                 known = hover.as_ref().map(|h| h.0.clone()).filter(|k| k.starts_with(&stem));
@@ -535,6 +544,7 @@ fn tooltip_item(
         }
     }
     let mut card = sh.lookups.lock().get(&key).map(|e| e.card.clone())?;
+    card.usual_ex = usual_ex;
     card.extra_l = (tip.header.x - tip.left).max(0) as f32;
     card.extra_r = (tip.right - (tip.header.x + tip.header.w)).max(0) as f32;
     let hd = &tip.header;

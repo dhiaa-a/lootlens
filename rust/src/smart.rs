@@ -43,17 +43,26 @@ pub struct GearText {
     pub quality: f64,
     pub props: Vec<(String, String)>, // "Energy Shield" -> "250"
     pub mods: Vec<String>,            // one line each, annotations removed
+    pub sockets: Option<u32>,         // only the copied text tells
+    pub enchants: Vec<String>,        // corruption bonuses, as marked in the copied text
+    pub rolls: Vec<crate::uniques::Roll>, // uniques: see `uniques::identify`
 }
 
 impl GearText {
     /// Identifies the item without its modifiers, so a misread digit does not start a new search.
     pub fn key(&self) -> String {
+        if self.rarity == "Unique" {
+            return crate::uniques::key(self);
+        }
         format!("rare|{}|{}|{}", self.base, self.ilvl.unwrap_or(0), crate::matcher::normalize(&self.name))
     }
 
     /// Is `key` the same item, allowing for a slightly different reading of its name?
     pub fn same_as(&self, key: &str) -> bool {
         let own = self.key();
+        if self.rarity == "Unique" {
+            return crate::uniques::same(&own, key);
+        }
         let (a, b): (Vec<&str>, Vec<&str>) = (own.split('|').collect(), key.split('|').collect());
         if a.len() != 4 || b.len() != 4 || a[..2] != b[..2] {
             return false;
@@ -63,6 +72,9 @@ impl GearText {
     }
 
     pub fn title(&self) -> String {
+        if self.rarity == "Unique" {
+            return crate::uniques::title(self);
+        }
         format!("{}{} · rare", self.base, self.ilvl.map(|i| format!(" · ilvl {i}")).unwrap_or_default())
     }
 }
@@ -94,14 +106,18 @@ pub fn parse_gear(text: &str) -> Option<GearText> {
             }
         }
     }
+    g.sockets = Some(g.props.iter().find(|p| p.0 == "Sockets").map_or(0, |p| p.1.matches('S').count() as u32));
     g.ilvl = sections[ilvl_at].iter().find_map(|l| l.strip_prefix("Item Level:")).and_then(|v| v.trim().parse().ok());
     for l in sections[ilvl_at + 1..].iter().flatten() {
-        if *l == "Corrupted" {
+        if matches!(*l, "Corrupted" | "Twice Corrupted") {
             g.corrupted = true;
         }
         // rune bonuses come with whatever is socketed, not with the item
         if l.starts_with('{') || l.starts_with("Note:") || l.ends_with("(rune)") {
             continue;
+        }
+        if l.ends_with("(enchant)") {
+            g.enchants.push(clean_mod(l));
         }
         g.mods.push(clean_mod(l));
     }

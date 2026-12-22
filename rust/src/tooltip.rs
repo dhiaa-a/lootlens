@@ -30,7 +30,7 @@ pub struct TooltipItem {
     pub right: i32,
     pub top: i32,
     pub bottom: i32,
-    pub gear: Option<GearText>, // rare items: everything readable, for smart pricing
+    pub gear: Option<GearText>, // rare and unique items: everything readable, for smart pricing
 }
 
 fn is_blue(fg: Rgb) -> bool {
@@ -65,7 +65,7 @@ pub fn analyze_all(lines: &[OcrLine], bgra: &[u8], w: i32, h: i32, data: &TradeD
 fn is_class_line(text: &str) -> bool {
     const WORDS: &[&str] = &["ring", "amulet", "belt", "body", "armour", "helmet", "gloves", "boots", "quiver", "buckler", "focus", "shield", "jewel", "quarterstaff",
         "warstaff", "crossbow", "bow", "wand", "sceptre", "staff", "spear", "flail", "talisman", "dagger", "claw", "mace", "axe", "sword", "one", "two", "hand", "handed",
-        "ezomyte", "maraketh", "vaal"];
+        "ezomyte", "maraketh", "vaal", "crest", "tower"];
     let t = crate::matcher::normalize(text);
     !text.contains(|c: char| c.is_ascii_digit() || c == ':') && !t.is_empty() && t.split(' ').all(|w| WORDS.contains(&w)) && smart::category(&t).is_some()
 }
@@ -110,6 +110,14 @@ fn analyze_at(ai: usize, lines: &[OcrLine], bgra: &[u8], w: i32, h: i32, data: &
             break;
         }
     }
+    // a unique's name may contain the name of a base type; its own is on the line below, in the same colour
+    if std::ptr::eq(header, chain[0]) && chain.len() > 1 {
+        let unique = |l: &OcrLine| label_colors(bgra, w, h, l.x, l.y, l.w, l.h).is_some_and(|c| rarity_from_color(c.1) == Rarity::Unique);
+        if let Some(b) = data.find_base(&chain[1].text).filter(|_| unique(chain[0]) && unique(chain[1])) {
+            base = Some(b);
+            header = chain[1];
+        }
+    }
     let base = base?;
     let (_, fg) = label_colors(bgra, w, h, header.x, header.y, header.w, header.h)?;
     let rarity = rarity_from_color(fg);
@@ -132,8 +140,8 @@ fn analyze_at(ai: usize, lines: &[OcrLine], bgra: &[u8], w: i32, h: i32, data: &
         }
     }
     let mut gear = None;
-    if rarity == Rarity::Rare {
-        let (g, unread) = read_rare(chain, header, anchor, &base, ilvl, data, |l| label_colors(bgra, w, h, l.x, l.y, l.w, l.h).is_some_and(|c| is_blue(c.1)));
+    if matches!(rarity, Rarity::Rare | Rarity::Unique) {
+        let (g, unread) = read_rare(chain, header, anchor, &base, rarity, ilvl, data, |l| label_colors(bgra, w, h, l.x, l.y, l.w, l.h).is_some_and(|c| is_blue(c.1)));
         unmatched = unread;
         gear = g;
     }
@@ -144,11 +152,12 @@ fn analyze_at(ai: usize, lines: &[OcrLine], bgra: &[u8], w: i32, h: i32, data: &
     })
 }
 
-/// A rare's tooltip: name, base type, class ("Boots"), properties ("Armour: 120"), then modifiers.
+/// A rare's or unique's tooltip: name, base type, class ("Boots"), properties ("Armour: 120"), then modifiers.
 /// Returns what was read and how many modifier lines were not understood.
-fn read_rare(chain: &[&OcrLine], header: &OcrLine, anchor: &OcrLine, base: &str, ilvl: Option<i32>, data: &TradeData, blue: impl Fn(&OcrLine) -> bool) -> (Option<GearText>, usize) {
+fn read_rare(chain: &[&OcrLine], header: &OcrLine, anchor: &OcrLine, base: &str, rarity: Rarity, ilvl: Option<i32>, data: &TradeData, blue: impl Fn(&OcrLine) -> bool) -> (Option<GearText>, usize) {
     let at = chain.iter().position(|l| std::ptr::eq(*l, header)).unwrap_or(0);
-    let mut g = GearText { base: base.into(), rarity: "Rare".into(), ilvl, name: if at > 0 { chain[0].text.clone() } else { String::new() }, ..Default::default() };
+    let unique = rarity == Rarity::Unique;
+    let mut g = GearText { base: base.into(), rarity: if unique { "Unique" } else { "Rare" }.into(), ilvl, name: if at > 0 { chain[0].text.clone() } else { String::new() }, ..Default::default() };
     let mut unread = 0;
     // "EZOMYTE BODY ARMOUR: ITEM LEVEL 80"
     if let Some(m) = ILVL.find(&anchor.text) {
@@ -165,7 +174,7 @@ fn read_rare(chain: &[&OcrLine], header: &OcrLine, anchor: &OcrLine, base: &str,
         let t = t.as_str();
         if g.class.is_empty() && !t.contains(|c: char| c.is_ascii_digit() || c == ':') && t.split(' ').count() <= 3 && smart::category(t).is_some() {
             g.class = t.to_string();
-        } else if t.eq_ignore_ascii_case("corrupted") {
+        } else if matches!(t.to_lowercase().as_str(), "corrupted" | "twice corrupted") {
             g.corrupted = true;
         } else if let Some((k, v)) = t.split_once(':') {
             let v = v.trim().to_string();
@@ -174,7 +183,8 @@ fn read_rare(chain: &[&OcrLine], header: &OcrLine, anchor: &OcrLine, base: &str,
             } else {
                 g.props.push((k.trim().to_string(), v));
             }
-        } else if data.match_stat(t).is_some() {
+        } else if unique || data.match_stat(t).is_some() {
+            // (uniques: `uniques::identify` knows what to look for, also in parts of a wrapped line)
             // the game prints small capitals, which OCR reports as capitals
             g.mods.push(if t.chars().any(|c| c.is_lowercase()) { t.to_string() } else { t.to_lowercase() });
         } else if blue(l) {
@@ -184,7 +194,7 @@ fn read_rare(chain: &[&OcrLine], header: &OcrLine, anchor: &OcrLine, base: &str,
     if g.class.is_empty() {
         g.class = base.to_string(); // "Sapphire Ring", "Heavy Belt": the base type names its class
     }
-    (smart::category(&g.class).is_some().then_some(g), unread)
+    ((unique && at > 0 || !unique && smart::category(&g.class).is_some()).then_some(g), unread)
 }
 
 impl TooltipItem {

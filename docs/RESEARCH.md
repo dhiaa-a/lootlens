@@ -206,3 +206,12 @@ check suggest screen reading at the least. Memory reading can't be ruled out, an
 - Areas with "airlock" in their id are trial entrances and count as home, as does any area where the stash was opened.
 - Essences differ by tint only, and the game shows them with more contrast than the art. Look-alikes are now compared by how well one brightness curve explains all three colour channels.
   In the recorded essence tab, 8 of 11 are unique now. Three stay ambiguous: Enhancement / Abrasion, Seeking / Abrasion / Enhancement, Sorcery / Command.
+
+### Pricing the version of a unique (2026-12-22)
+- poe.ninja has one price per name and base, but lists every modifier with its roll range. That tells which modifiers vary, how good a roll is, and rejects misread numbers.
+- Search: same name and base, same corruption state, sockets if more than usual (or corrupted), rolls within 15 % of their range. Then half of the rolls, then none.
+  Rolls below 30 % of their range are not asked for: any copy has that.
+- The site keeps separate "(Local)" stats for armour, evasion and so on. poe.ninja marks those modifiers with `local_` ids.
+- Checked with two real searches (same rolls, 107 evasion / 30 dexterity): corrupted Foxshade with 4 sockets at least 9 div (8 listed; the game's market showed 9-10 div), plain Foxshade 1 ex (650 listed).
+- The tooltip does not print the socket count, only Ctrl+C does. Sockets are drawn on the hovered item as rings; counting them there needs more samples (filled sockets, neighbouring items).
+- Charms, flasks, relics and tablets have no class line that is recognised, so without "Item Level" they keep the poe.ninja price.
