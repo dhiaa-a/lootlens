@@ -209,6 +209,7 @@ pub fn scanner_thread(sh: Arc<Shared>) {
             for z in cl.poll() {
                 log::info!("entered zone: {z}");
                 tracker.zone_changed();
+                sh.earnings.lock().entered();
                 sh.zones.lock().enter(&z, unix_now());
             }
             // app started mid-zone: open the visit once the game is really there
@@ -499,7 +500,12 @@ fn tooltip_item(
     let request = tip.as_ref().and_then(|t| match &t.gear {
         Some(g) => {
             // the same item under a slightly different reading keeps its card
-            let known = sh.lookups.lock().keys().find(|k| g.same_as(k)).cloned();
+            let mut known = sh.lookups.lock().keys().find(|k| g.same_as(k)).cloned();
+            if known.is_none() && g.name.is_empty() {
+                // its name was missed this time: still the item hovered a moment ago
+                let stem = format!("rare|{}|", g.base);
+                known = hover.as_ref().map(|h| h.0.clone()).filter(|k| k.starts_with(&stem));
+            }
             Some((known.unwrap_or_else(|| g.key()), g.title(), Lookup::Smart(Box::new(g.clone()))))
         }
         None => t.query(cfg.lookup_ilvl_window).map(|q| (q.key(), t.title(), Lookup::Listings(q))),
@@ -509,7 +515,9 @@ fn tooltip_item(
         return None;
     };
     // a rare takes several searches out of a small allowance: be sure the player means it
-    let dwell = cfg.lookup_dwell_ms.max(if tip.gear.is_some() { 1000 } else { 0 });
+    // (and give a missed name the chance to be read, or the same item would be searched for twice)
+    let nameless = tip.gear.as_ref().is_some_and(|g| g.name.is_empty()) && key.ends_with('|');
+    let dwell = cfg.lookup_dwell_ms.max(if nameless { 3000 } else if tip.gear.is_some() { 1000 } else { 0 });
     if hover.as_ref().is_none_or(|h| h.0 != key) {
         *hover = Some((key.clone(), Instant::now(), false));
     }

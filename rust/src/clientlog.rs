@@ -84,7 +84,7 @@ impl ClientLogTail {
 /// lists of item names that read exactly like ground labels.
 fn is_safe_area(id: &str) -> bool {
     let id = id.to_lowercase();
-    id.contains("town") || id.contains("hideout")
+    id.contains("town") || id.contains("hideout") || id.contains("airlock") // the entrance of a trial
 }
 
 // ----------------------------------------------------------- copied item text
@@ -133,6 +133,12 @@ pub fn parse_item_text(text: &str) -> Option<CopiedItem> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_trial_entrance_is_safe_but_the_trial_is_not() {
+        assert!(super::is_safe_area("G3_10_Airlock"));
+        assert!(!super::is_safe_area("G3_10"));
+    }
 
     #[test]
     fn zone_tail() {

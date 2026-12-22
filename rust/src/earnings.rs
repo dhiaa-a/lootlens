@@ -39,6 +39,7 @@ pub struct Earnings {
     bag: Option<Bag>,        // last accepted look
     outside: bool,           // on a map right now
     farmed: bool,            // on a map at some point since that look
+    hub: bool,               // this area has a stash (the entrance of a trial), so it counts as home
     home: bool,              // in town or hideout at some point since that look
     pending: Option<(Bag, bool)>, // a look waiting for a second one that agrees
     path: Option<PathBuf>,
@@ -87,9 +88,15 @@ impl Earnings {
 
     /// Where the player is now: `safe` = town or hideout.
     pub fn zone(&mut self, safe: bool) {
+        let safe = safe || self.hub;
         self.outside = !safe;
         self.farmed |= !safe;
         self.home |= safe;
+    }
+
+    /// A new area was entered.
+    pub fn entered(&mut self) {
+        self.hub = false;
     }
 
     /// One look at the inventory. `marks` are its priced items. Returns what was booked, if anything.
@@ -119,6 +126,10 @@ impl Earnings {
                     booked.push(Gain { at: now, name: n.clone(), qty: d, ex: d as f64 * unit });
                 }
             }
+        }
+        if stash_open {
+            self.hub = true; // wherever a stash is, taking things out of it is not income
+            self.outside = false;
         }
         self.bag = Some(next);
         self.farmed = self.outside;
@@ -186,6 +197,7 @@ mod tests {
         let mut e = Earnings::default();
         let v = Count::Value;
         assert!(look(&mut e, &[("Chaos Orb", v(10), 11.0)], false, 0.0).is_empty()); // starting point
+        e.entered();
         e.zone(false);
         e.zone(true);
         // back from a map: the stash opens with the loot still in the bags
@@ -196,6 +208,7 @@ mod tests {
         assert!(look(&mut e, &[], true, 1010.0).is_empty());
         assert!(look(&mut e, &[("Exalted Orb", v(20), 1.0)], true, 1020.0).is_empty());
         // on a map, nothing changed; then five exalts are used up
+        e.entered();
         e.zone(false);
         assert!(look(&mut e, &[("Exalted Orb", v(20), 1.0)], false, 1030.0).is_empty());
         look(&mut e, &[("Exalted Orb", v(15), 1.0)], false, 1100.0);
@@ -210,6 +223,7 @@ mod tests {
     fn unreadable_stacks_wait_until_they_can_be_read() {
         let mut e = Earnings::default();
         let v = Count::Value;
+        e.entered();
         e.zone(false);
         look(&mut e, &[("Chaos Orb", v(10), 10.0)], false, 0.0);
         assert!(look(&mut e, &[("Chaos Orb", Count::Unreadable, 10.0)], false, 10.0).is_empty()); // 18: has an 8
@@ -228,9 +242,29 @@ mod tests {
         assert!(look(&mut e, &[], false, 100.0).is_empty());
         // loot counts even when the stash was open on both looks around the map
         look(&mut e, &[], true, 110.0);
+        e.entered();
         e.zone(false);
         e.zone(true);
         assert_eq!(look(&mut e, &[("Divine Orb", Count::Single, 299.8)], true, 900.0).len(), 1);
+    }
+
+    #[test]
+    fn a_stash_at_the_entrance_of_a_trial_is_not_loot() {
+        let mut e = Earnings::default();
+        let v = Count::Value;
+        e.zone(true);
+        look(&mut e, &[], false, 0.0);
+        e.entered();
+        e.zone(false); // an area not known to be safe
+        look(&mut e, &[], true, 10.0);
+        e.zone(false);
+        assert!(look(&mut e, &[("Chaos Orb", v(50), 11.0)], true, 20.0).is_empty());
+        e.zone(false);
+        assert!(look(&mut e, &[("Chaos Orb", v(60), 11.0)], false, 30.0).is_empty());
+        // inside the trial loot counts again
+        e.entered();
+        e.zone(false);
+        assert_eq!(look(&mut e, &[("Chaos Orb", v(65), 11.0)], false, 40.0)[0].qty, 5);
     }
 
     #[test]

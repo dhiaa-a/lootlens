@@ -31,7 +31,10 @@ impl Pipeline {
 
     /// OCR a BGRA frame and return the matched, style-classified detections.
     pub fn process(&self, bgra: &[u8], w: i32, h: i32) -> FrameResult {
-        let gray = to_ocr_gray(bgra, w, h, &self.masks);
+        // Only the skill bar is blanked. The minimap, quest list, buffs and chat are read like everything else,
+        // because tooltips are drawn over them; what they contain is just never loot on the ground.
+        let (blank, hud): (Vec<[f32; 4]>, Vec<[f32; 4]>) = self.masks.iter().partition(|m| m[3] >= 0.999);
+        let gray = to_ocr_gray(bgra, w, h, &blank);
         let t0 = Instant::now();
         let band = 90.max(h / 8); // ~180 px at 1440p: a couple of label rows per band
         let lines = crate::matcher::join_split(self.ocr.recognize_bands(&gray, w, h, band, 24.max(band / 4)));
@@ -45,6 +48,7 @@ impl Pipeline {
             .into_iter()
             // a label cut by the window edge reads as a different, shorter name
             .filter(|d| d.line.x > m && d.line.y > m && d.line.x + d.line.w < w - m && d.line.y + d.line.h < h - m)
+            .filter(|d| d.kind == Kind::Hover || !in_hud(&d.line, &hud, w, h))
             .filter(|d| !market && !in_upgrade_panel(&d.line, &panels, h) && !is_price_tag(d, &lines, h) && !is_socketed(d, &lines, h))
             .map(|mut d| {
                 d.style = label_style(bgra, w, h, d.line.x, d.line.y, d.line.w, d.line.h);
@@ -68,6 +72,12 @@ pub fn load_bgra(path: &str) -> anyhow::Result<(Vec<u8>, i32, i32)> {
         px.swap(0, 2); // RGBA -> BGRA
     }
     Ok((buf, w, h))
+}
+
+/// Is the middle of this line inside one of the HUD areas (fractions of the frame)?
+fn in_hud(l: &OcrLine, areas: &[[f32; 4]], w: i32, h: i32) -> bool {
+    let (x, y) = (l.cx() / w as f32, l.cy() / h as f32);
+    areas.iter().any(|m| x >= m[0] && x < m[2] && y >= m[1] && y < m[3])
 }
 
 /// Is the market (item search) or the currency exchange open? Prices are already on screen there, so the
@@ -159,6 +169,13 @@ mod tests {
         assert!(is_socketed(&d, &[OcrLine::new("RUNE", 1177, 338, 56, 17)], 1440));
         // the same tooltip for one in the stash
         assert!(!is_socketed(&d, &[OcrLine::new("STACK SIZE: 2/10", 1118, 342, 171, 23), OcrLine::new("RUNE", 1177, 371, 56, 17)], 1440));
+    }
+
+    #[test]
+    fn hud_areas_hide_labels_only_inside_them() {
+        let quests = [[0.8, 0.27, 1.0, 0.47]];
+        assert!(in_hud(&OcrLine::new("Divine Orb", 2200, 500, 200, 20), &quests, 2560, 1440));
+        assert!(!in_hud(&OcrLine::new("Divine Orb", 1900, 500, 200, 20), &quests, 2560, 1440));
     }
 
     #[test]

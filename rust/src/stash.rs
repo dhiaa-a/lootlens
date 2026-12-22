@@ -154,15 +154,31 @@ pub fn describe_icon(icon: &RgbaImage) -> Vec<f32> {
     descriptor_from(&img)
 }
 
+/// Share of the cell's variance explained by the art through one monotone-ish curve common to red, green and
+/// blue: art values are put in 24 equal groups, and what varies inside a group is what the art cannot explain.
+fn explained(cell: &[f32], art: &[f32], digits: usize) -> f32 {
+    let mut v: Vec<(f32, f32)> = (0..DIM).filter(|i| !under_digits(i / 3, digits)).map(|i| (art[i], cell[i])).collect();
+    v.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    let spread = |g: &[(f32, f32)]| {
+        let m = g.iter().map(|p| p.1).sum::<f32>() / g.len() as f32;
+        g.iter().map(|p| (p.1 - m).powi(2)).sum::<f32>()
+    };
+    let total = spread(&v);
+    if total < 1e-3 { 0.0 } else { 1.0 - v.chunks(v.len().div_ceil(24)).map(spread).sum::<f32>() / total }
+}
+/// Icons whose [`explained`] shares differ by less than this cannot be told apart.
+const SAME_ART: f32 = 0.012;
+
 pub struct IconLib {
     names: Vec<String>,
     /// Normalised descriptors, one set per printed-digit count (0 = no number .. 3 = three or more).
     vecs: [Vec<f32>; 4],
+    raw: Vec<Vec<f32>>,
 }
 
 impl IconLib {
     pub fn new() -> Self {
-        Self { names: vec![], vecs: Default::default() }
+        Self { names: vec![], vecs: Default::default(), raw: vec![] }
     }
     pub fn add(&mut self, name: &str, icon: &RgbaImage) {
         self.names.push(name.to_string());
@@ -170,6 +186,7 @@ impl IconLib {
         for (d, set) in self.vecs.iter_mut().enumerate() {
             set.extend(normalise(&raw, d));
         }
+        self.raw.push(raw);
     }
     pub fn len(&self) -> usize {
         self.names.len()
@@ -177,19 +194,36 @@ impl IconLib {
 
     /// The `n` best (name, score) for a cell showing a number of `digits` digits, best first.
     pub fn top(&self, desc: &[f32], digits: usize, n: usize) -> Vec<(&str, f32)> {
+        self.top_index(desc, digits, n).into_iter().map(|(i, s)| (self.names[i].as_str(), s)).collect()
+    }
+
+    fn top_index(&self, desc: &[f32], digits: usize, n: usize) -> Vec<(usize, f32)> {
         let d = digits.min(3);
         let q = normalise(desc, d);
         let mut scored: Vec<(usize, f32)> = self.vecs[d].chunks_exact(DIM).enumerate()
             .map(|(i, v)| (i, v.iter().zip(&q).map(|(a, b)| a * b).sum::<f32>())).collect();
         scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
-        scored.into_iter().take(n).map(|(i, s)| (self.names[i].as_str(), s)).collect()
+        scored.truncate(n);
+        scored
     }
 
     /// The best match and everything within `tie` of it.
     pub fn candidates(&self, desc: &[f32], digits: usize, tie: f32) -> Vec<(&str, f32)> {
-        let v = self.top(desc, digits, 12);
+        let v = self.top_index(desc, digits, 12);
         let best = v.first().map_or(0.0, |s| s.1);
-        v.into_iter().take_while(|s| s.1 >= best - tie).collect()
+        // Tints hardly show in that score, and the game's picture has more contrast than the art. So the
+        // look-alikes are compared again by how well *one* brightness curve explains all three channels.
+        let mut near: Vec<(f32, usize, f32)> = v.into_iter().take_while(|s| s.1 >= best - tie.max(0.05)).map(|(i, s)| (explained(desc, &self.raw[i], digits), i, s)).collect();
+        near.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+        let first = near.first().map_or(0.0, |n| n.0);
+        near.into_iter().take_while(|n| n.0 >= first - SAME_ART).map(|(_, i, s)| (self.names[i].as_str(), s)).collect()
+    }
+
+    /// How much the cell looks like one given item (0 if there is no art for it).
+    pub fn score_of(&self, desc: &[f32], digits: usize, name: &str) -> f32 {
+        let q = normalise(desc, digits.min(3));
+        self.names.iter().zip(self.vecs[digits.min(3)].chunks_exact(DIM)).filter(|(n, _)| *n == name)
+            .map(|(_, v)| v.iter().zip(&q).map(|(a, b)| a * b).sum::<f32>()).fold(0.0, f32::max)
     }
 }
 
@@ -350,6 +384,10 @@ pub fn scan_currency(bgra: &[u8], w: i32, h: i32, lib: &IconLib, price_ex: &dyn 
         let score = looks.first().map_or(0.0, |l| l.1);
         filled += 1;
         confirmed += (score >= 0.5 && looks.iter().any(|l| l.0 == *name)) as usize;
+        if lib.score_of(&desc, count.digits(), name) < 0.55 {
+            s.unpriced += 1; // something covers it, usually a tooltip (0.45 at most; the real thing 0.72 and up)
+            continue;
+        }
         let Some(unit) = price_ex(name) else {
             s.unpriced += 1;
             continue;

@@ -54,8 +54,12 @@ impl GearText {
     /// Is `key` the same item, allowing for a slightly different reading of its name?
     pub fn same_as(&self, key: &str) -> bool {
         let own = self.key();
-        let (Some((a, name_a)), Some((b, name_b))) = (own.rsplit_once('|'), key.rsplit_once('|')) else { return false };
-        a == b && crate::matcher::ratio100(name_a, name_b) >= 80.0
+        let (a, b): (Vec<&str>, Vec<&str>) = (own.split('|').collect(), key.split('|').collect());
+        if a.len() != 4 || b.len() != 4 || a[..2] != b[..2] {
+            return false;
+        }
+        // the item level is 0 when the tooltip did not show it
+        (a[2] == b[2] || a[2] == "0" || b[2] == "0") && !a[3].is_empty() && !b[3].is_empty() && crate::matcher::ratio100(a[3], b[3]) >= 80.0
     }
 
     pub fn title(&self) -> String {

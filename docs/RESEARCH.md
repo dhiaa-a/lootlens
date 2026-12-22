@@ -196,3 +196,13 @@ check suggest screen reading at the least. Memory reading can't be ruled out, an
 - The digit 8 was harvested from recordings (five equal copies), not from a lossless frame; up to 4 px of difference are tolerated.
 - A counted drop that was picked up used to swallow the next drop of the same item nearby; it is now remembered for 30 s and a short distance only.
 - Currency tab slots 14, 19, 20, 31 and 36 were empty, so what they hold is not in the table (they fall back to icon matching; 31 is assumed Perfect Chaos).
+
+### Six fixes from the second set of recordings (2026-12-22)
+- **Text ending at x = 2048 was our own HUD mask, not the OCR engine.** The quest list area (from 80 % of the width) was blanked before reading, and tooltips are drawn over it.
+  Now only the skill bar is blanked; the other areas are read, and ground labels in them are ignored. Costs 0-60 ms per frame on the replays.
+- "Item Level" is only printed with advanced descriptions on. Without it, the item class line ("BOOTS") is the landmark, and at least one modifier must have been read.
+- Digits: the nearest shape within 7 px wins if the second is at least 7 px further off (size may differ by 1 px). Shapes that stay unread go into the log as text, ready for the glyph table.
+- Named currency slots that match their own icon below 0.55 are covered (0.45 at most under a tooltip, 0.72 and up otherwise) and are not counted.
+- Areas with "airlock" in their id are trial entrances and count as home, as does any area where the stash was opened.
+- Essences differ by tint only, and the game shows them with more contrast than the art. Look-alikes are now compared by how well one brightness curve explains all three colour channels.
+  In the recorded essence tab, 8 of 11 are unique now. Three stay ambiguous: Enhancement / Abrasion, Seeking / Abrasion / Enhancement, Sorcery / Command.

@@ -10,7 +10,8 @@
 //! shape reads as [`Count::Unreadable`], never as a wrong number. The glyph table was harvested from
 //! real frames.
 
-use std::sync::OnceLock;
+use std::collections::HashSet;
+use std::sync::{LazyLock, Mutex, OnceLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Count {
@@ -340,14 +341,30 @@ fn distance(c: &Comp, t: &Tpl, ox: i32, oy: i32) -> usize {
     d
 }
 
-/// The digit whose shape matches exactly (a few stray pixels of tolerance: any two digits differ by 16 or more), if any.
+/// The digit this shape is closest to, if it is close and no other digit is nearly as close (any two
+/// digits differ by 16 pixels or more).
 fn classify(c: &Comp) -> Option<char> {
-    templates().iter()
-        .filter(|t| t.w == c.w && t.h == c.h)
-        .map(|t| (distance(c, t, 0, 0), t.ch))
-        .min()
-        .filter(|&(d, _)| d <= 4)
-        .map(|(_, ch)| ch)
+    let mut near: Vec<(usize, char)> = templates().iter()
+        .filter(|t| t.w.abs_diff(c.w) <= 1 && t.h.abs_diff(c.h) <= 1)
+        .map(|t| ((-1..=1).flat_map(|oy| (-1..=1).map(move |ox| (ox, oy))).map(|(ox, oy)| distance(c, t, ox, oy)).min().unwrap(), t.ch))
+        .collect();
+    near.sort();
+    let (d, ch) = *near.first()?;
+    if d <= 7 && near.get(1).is_none_or(|n| n.0 >= d + 7) {
+        return Some(ch);
+    }
+    report_unknown(c, d, ch);
+    None
+}
+
+/// Put an outlined, digit-sized shape nobody knows into the log, once, in the form `GLYPHS` uses.
+fn report_unknown(c: &Comp, d: usize, ch: char) {
+    static SEEN: LazyLock<Mutex<HashSet<Vec<bool>>>> = LazyLock::new(Default::default);
+    let mut seen = SEEN.lock().unwrap();
+    if seen.len() < 40 && seen.insert(c.bits.clone()) {
+        let rows: Vec<String> = c.bits.chunks(c.w).map(|r| r.iter().map(|&b| if b { '#' } else { '.' }).collect()).collect();
+        log::info!("unread digit shape {}x{} (nearest {ch}, {d} px off):\n{}", c.w, c.h, rows.join("\n"));
+    }
 }
 
 /// Whether stack sizes can be read at this cell size (only the 1440p glyphs are known).

@@ -47,7 +47,27 @@ pub fn analyze(lines: &[OcrLine], bgra: &[u8], w: i32, h: i32, data: &TradeData)
 /// Every equipment tooltip on screen. The game shows two when you hover gear (the hovered item and
 /// the one you have equipped), so callers must choose: see [`nearest`].
 pub fn analyze_all(lines: &[OcrLine], bgra: &[u8], w: i32, h: i32, data: &TradeData) -> Vec<TooltipItem> {
-    (0..lines.len()).filter(|&i| ILVL.is_match(&lines[i].text)).filter_map(|i| analyze_at(i, lines, bgra, w, h, data)).collect()
+    let mut tips: Vec<TooltipItem> = (0..lines.len()).filter(|&i| ILVL.is_match(&lines[i].text)).filter_map(|i| analyze_at(i, lines, bgra, w, h, data)).collect();
+    // The item level is only printed while advanced descriptions are shown. Otherwise the class line
+    // ("Boots") is the landmark; the modifiers have to be there too, or a ground label could pass.
+    for i in (0..lines.len()).filter(|&i| is_class_line(&lines[i].text)) {
+        let Some(t) = analyze_at(i, lines, bgra, w, h, data) else { continue };
+        let known = tips.iter().any(|k| k.header.x == t.header.x && k.header.y == t.header.y);
+        let modded = !t.mods.is_empty() || t.gear.as_ref().is_some_and(|g| !g.mods.is_empty());
+        if !known && modded && t.header.y < lines[i].y {
+            tips.push(t);
+        }
+    }
+    tips
+}
+
+/// "BOOTS", "TWO HAND MACE", "EZOMYTE BODY ARMOUR": nothing but words that make up an item class.
+fn is_class_line(text: &str) -> bool {
+    const WORDS: &[&str] = &["ring", "amulet", "belt", "body", "armour", "helmet", "gloves", "boots", "quiver", "buckler", "focus", "shield", "jewel", "quarterstaff",
+        "warstaff", "crossbow", "bow", "wand", "sceptre", "staff", "spear", "flail", "talisman", "dagger", "claw", "mace", "axe", "sword", "one", "two", "hand", "handed",
+        "ezomyte", "maraketh", "vaal"];
+    let t = crate::matcher::normalize(text);
+    !text.contains(|c: char| c.is_ascii_digit() || c == ':') && !t.is_empty() && t.split(' ').all(|w| WORDS.contains(&w)) && smart::category(&t).is_some()
 }
 
 /// The tooltip belonging to the hovered item: the one whose panel is closest to the cursor.
@@ -136,6 +156,9 @@ fn read_rare(chain: &[&OcrLine], header: &OcrLine, anchor: &OcrLine, base: &str,
         if smart::category(class).is_some() {
             g.class = class.to_string();
         }
+    }
+    if is_class_line(&anchor.text) {
+        g.class = anchor.text.clone();
     }
     for l in chain[at + 1..].iter().filter(|l| !std::ptr::eq(**l, anchor)) {
         let t = smart::clean_mod(&l.text);
@@ -311,6 +334,26 @@ mod tests {
         assert_eq!((g.name.as_str(), g.base.as_str(), g.class.as_str(), g.ilvl, g.quality), ("Gale Snare", "Heavy Belt", "Belt", Some(81), 12.0));
         assert_eq!((g.mods.len(), t.unmatched_mods), (3, 1), "{:?}", g.mods);
         assert!(g.same_as("rare|Heavy Belt|81|gale snore") && !g.same_as("rare|Heavy Belt|82|gale snare") && !g.same_as("rare|Heavy Belt|81|doom lash"));
+    }
+
+    #[test]
+    fn rare_without_an_item_level_line() {
+        const GREY: [u8; 3] = [127, 127, 127];
+        const BLUE: [u8; 3] = [136, 136, 255];
+        const YELLOW: [u8; 3] = [255, 255, 119];
+        let read = |spec: &[(&str, [u8; 3])]| {
+            let spec: Vec<(OcrLine, [u8; 3])> = spec.iter().enumerate().map(|(i, (t, c))| { let wd = 20 + t.len() as i32 * 9; (OcrLine::new(t, 500 - wd / 2, 100 + 30 * i as i32, wd, 22), *c) }).collect();
+            let (img, w, h) = frame(&spec);
+            let lines: Vec<OcrLine> = spec.into_iter().map(|s| s.0).collect();
+            analyze_all(&lines, &img, w, h, &data())
+        };
+        let t = read(&[("Gale Snare", YELLOW), ("Heavy Belt", YELLOW), ("BELT", GREY), ("Requires: Level 40", GREY), ("+60 to maximum Life", BLUE)]);
+        let g = t[0].gear.as_ref().unwrap();
+        assert_eq!((t.len(), g.base.as_str(), g.class.as_str(), g.ilvl, g.mods.len()), (1, "Heavy Belt", "BELT", None, 1));
+        // the same item with its level shown keeps its card
+        assert!(g.same_as("rare|Heavy Belt|81|gale snare") && !g.same_as("rare|Heavy Belt|81|"));
+        // labels on the ground
+        assert!(read(&[("Gold Ring", YELLOW), ("Heavy Belt", YELLOW), ("Belt", GREY)]).is_empty());
     }
 
     #[test]

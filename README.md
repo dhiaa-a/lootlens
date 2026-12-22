@@ -43,7 +43,7 @@ Other commands:
 .\run.ps1 --stash-scan frame.png                   # recognise the stash/inventory items of a snapshot
 .\run.ps1 -Python                                  # the older Python build
 .\run.ps1 --record                                 # also save what it saw and decided to ~/.lootlens/recordings (game window only, newest 300)
-cd rust; cargo test --release                      # 99 tests
+cd rust; cargo test --release                      # 103 tests
 ```
 
 ## What it does
