@@ -269,24 +269,23 @@ pub fn scanner_thread(sh: Arc<Shared>) {
                 Some(lib) if open[0] || open[1] => crate::stash::scan_frame(&frame.data, frame.w, frame.h, &lib, &|n| sh.prices.exalted_value(n, 1)),
                 _ => crate::stash::FrameScan { marks: vec![], panels: [None, None] },
             };
-            // Remember what the open tab is worth. A tooltip hides cells, so only record while the
-            // cursor is off the panels (a hover would otherwise look like items disappearing).
-            if scan.panels.iter().any(|p| p.is_some()) {
+            // Remember what the open tab and the bags are worth. A tooltip or an item in the hand hides cells,
+            // so only record when the cursor is not on an item (it would look like items disappearing).
+            if scan.panels.iter().any(|p| p.is_some()) && !fr.dets.iter().any(|d| d.kind == Kind::Hover) {
                 let (cx, cy) = win::cursor_pos();
                 let origin = sh.game.read().rect.map_or((0, 0), |r| (r.0, r.1));
-                let (cx, cy) = ((cx - origin.0) as f32, (cy - origin.1) as f32);
-                let over = crate::stash::layout(frame.w, frame.h).iter().zip(&scan.panels).any(|(g, p)| {
-                    p.is_some() && cx >= g.x - 14.0 && cx <= g.x + g.cols as f32 * g.cell + 14.0 && cy >= g.y - 14.0 && cy <= g.y + g.rows as f32 * g.cell + 14.0
-                });
-                if !over {
+                if !crate::stash::cursor_on_item(&frame.data, frame.w, frame.h, (cx - origin.0) as f32, (cy - origin.1) as f32) {
                     let now = unix_now();
+                    let of = |p: usize| scan.marks.iter().filter(|m| m.panel == p).collect::<Vec<&crate::stash::CellMark>>();
                     let mut wealth = sh.wealth.lock();
                     if let Some(sum) = &scan.panels[0] {
-                        let marks: Vec<&crate::stash::CellMark> = scan.marks.iter().filter(|m| m.panel == 0).collect();
-                        wealth.observe_stash(sum, &marks, now);
+                        wealth.observe_stash(sum, &of(0), now);
                     }
                     if let Some(sum) = &scan.panels[1] {
                         wealth.observe_inventory(sum, now);
+                        for g in sh.earnings.lock().observe(&of(1), scan.panels[0].is_some(), now) {
+                            log::info!("bags: {:+} {} = {:+.1} ex", g.qty, g.name, g.ex);
+                        }
                     }
                     wealth.save_if_due(now, false);
                 }

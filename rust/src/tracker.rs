@@ -280,10 +280,6 @@ impl Session {
         self.feed.insert(0, ev);
         self.feed.truncate(40);
     }
-    pub fn per_hour(&self) -> f64 {
-        let hours = ((unix_now() - self.started) / 3600.0).max(1.0 / 60.0);
-        self.total_ex / hours
-    }
 }
 
 #[cfg(test)]

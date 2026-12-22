@@ -9,6 +9,7 @@ use crate::follower::{FollowFrame, FollowerCore};
 use crate::prices::PriceBook;
 use crate::stash::{CellMark, IconLib, PanelSummary};
 use crate::tracker::Session;
+use crate::earnings::Earnings;
 use crate::wealth::Wealth;
 use crate::zones::ZoneTracker;
 use crate::trade::{LookupEntry, LookupReq, TradeData};
@@ -62,6 +63,7 @@ pub struct Shared {
     pub hud: Mutex<HudState>,
     pub zones: Mutex<ZoneTracker>,
     pub wealth: Mutex<Wealth>,
+    pub earnings: Mutex<Earnings>,
     pub full_req: AtomicBool,
     pub full_frame: Mutex<Option<FullFrame>>,
     pub reset_req: AtomicBool,
@@ -89,6 +91,7 @@ impl Shared {
             hud: Mutex::new(HudState::default()),
             zones: Mutex::new(if test_mode && std::env::var_os("LOOTLENS_SEED_ZONES").is_some() { ZoneTracker::seeded(crate::util::unix_now()) } else if test_mode { ZoneTracker::new() } else { ZoneTracker::load() }),
             wealth: Mutex::new(if test_mode && std::env::var_os("LOOTLENS_SEED_ZONES").is_some() { Wealth::seeded(crate::util::unix_now()) } else if test_mode { Wealth::default() } else { Wealth::load() }),
+            earnings: Mutex::new(if test_mode && std::env::var_os("LOOTLENS_SEED_ZONES").is_some() { Earnings::seeded(crate::util::unix_now()) } else if test_mode { Earnings::default() } else { Earnings::load() }),
             full_req: AtomicBool::new(false),
             full_frame: Mutex::new(None),
             reset_req: AtomicBool::new(false),

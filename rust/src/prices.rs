@@ -377,6 +377,26 @@ impl PriceBook {
         format!("{n} {u}")
     }
 
+    /// "+3.04 div" / "\u{2212}12.0 c"
+    pub fn format_signed(&self, ex: f64, unit: &str) -> String {
+        format!("{}{}", if ex < 0.0 { "\u{2212}" } else { "+" }, self.format_ex(ex.abs(), unit))
+    }
+
+    /// The same amount in divine and in chaos, for "what do I get if I sell all of it".
+    pub fn format_div_chaos(&self, ex: f64) -> (String, String) {
+        let r = self.rates();
+        let div = if r.exalted > 0.0 { ex / r.exalted } else { 0.0 };
+        (format!("{div:.2} div"), format!("{:.0} c", div * r.chaos))
+    }
+
+    /// Would a stack worth `ex` sell without moving the market? True when the item trades enough
+    /// (>= 10 div of volume) and the stack is at most a tenth of that volume.
+    pub fn sells_easily(&self, name: &str, ex: f64) -> bool {
+        let Some(e) = self.get(name) else { return false };
+        let rate = self.rates().exalted.max(1e-9);
+        e.volume >= crate::valuation::THIN_EXCHANGE_DIV && ex / rate <= 0.1 * e.volume
+    }
+
     /// Human formatting: big values in divines, small ones in exalts/chaos.
     pub fn format_parts(&self, ex: f64, unit: &str) -> (String, &'static str) {
         let r = self.rates();

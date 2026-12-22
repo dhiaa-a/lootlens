@@ -68,7 +68,7 @@ impl OptionsHost {
                     ui.horizontal(|ui| {
                         ui.heading("LootLens");
                         ui.add_space(12.0);
-                        for (i, name) in ["Settings", "Maps", "Prices", "Stash"].iter().enumerate() {
+                        for (i, name) in ["Settings", "Earnings", "Prices", "Stash"].iter().enumerate() {
                             if ui.selectable_label(tab.load(Ordering::Relaxed) == i, *name).clicked() {
                                 tab.store(i, Ordering::Relaxed);
                             }
@@ -164,10 +164,31 @@ fn maps_tab(ui: &mut egui::Ui, sh: &Shared, unit: &str) {
     let pr = &sh.prices;
     let (live, hist, v1, v3, started) = {
         let z = sh.zones.lock();
-        (z.live(now), z.history.clone(), z.value_last(3600.0, now), z.value_last(10800.0, now), sh.hud.lock().session.started)
+        (z.live(now), z.history.clone(), z.value_last(3600.0, now), z.value_last(7200.0, now), sh.hud.lock().session.started)
     };
+    {
+        let e = sh.earnings.lock();
+        ui.horizontal(|ui| {
+            for (label, s) in [("1 h", 3600.0), ("2 h", 7200.0), ("24 h", 86400.0)] {
+                let w = e.window(s, now);
+                let col = if w.net_ex() < 0.0 { DOWN } else { UP };
+                ui.label(RichText::new(format!("{label}  {}", pr.format_signed(w.net_ex(), unit))).size(20.0).strong().color(col))
+                    .on_hover_text(format!("gained {}, spent {}", pr.format_ex(w.gained_ex, unit), pr.format_ex(w.spent_ex, unit)));
+                ui.add_space(14.0);
+            }
+        });
+        ui.label(RichText::new("What you made: the change in what your inventory is worth. Moving items to or from the stash does not count. \
+            Gear is not included, only items with a market price.").weak());
+        let items = e.by_item(7200.0, now);
+        if !items.is_empty() {
+            let text = |r: &(String, i64, f64)| format!("{:+}\u{00d7} {} ({})", r.1, r.0, pr.format_signed(r.2, unit));
+            ui.label(format!("Last 2 h, most valuable: {}", items.iter().take(4).map(text).collect::<Vec<_>>().join("  \u{00b7}  ")));
+        }
+    }
+    ui.add_space(8.0);
+    ui.separator();
     let rate = |ex: f64, secs: f64| pr.format_ex(if secs < 60.0 { 0.0 } else { ex / (secs / 3600.0) }, unit);
-    ui.label(format!("Session: {} in {}   ·   last hour {}   ·   last 3 h {}",
+    ui.label(format!("Loot seen: {} in {}   ·   last hour {}   ·   last 2 h {}",
                      pr.format_ex(sh.hud.lock().session.total_ex, unit), fmt_duration(now - started), pr.format_ex(v1, unit), pr.format_ex(v3, unit)));
     ui.label(RichText::new("Loot seen on the ground per run (picked up or not). Nothing is counted in hideouts and towns; visits under 20 s are not logged.").weak());
     ui.add_space(6.0);

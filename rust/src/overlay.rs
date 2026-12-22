@@ -296,19 +296,25 @@ impl Painter<'_> {
             (format!("{} · 1 div = {:.0} ex", pr.league(), self.rates.exalted), DIM, 13.0, false),
         ];
         let now = unix_now();
-        let (live, v1, v3, r3) = {
+        let (live, v1, v2) = {
             let z = self.sh.zones.lock();
-            (z.live(now), z.value_last(3600.0, now), z.value_last(10800.0, now), z.rate_last(10800.0, sess.started, now))
+            (z.live(now), z.value_last(3600.0, now), z.value_last(7200.0, now))
         };
+        let (m1, m2) = {
+            let e = self.sh.earnings.lock();
+            (e.window(3600.0, now).net_ex(), e.window(7200.0, now).net_ex())
+        };
+        let col = |v: f64| if v > 0.0 { UP } else if v < 0.0 { DOWN } else { DIM };
+        lines.push((format!("Made  {} in 1 h", pr.format_signed(m1, unit)), col(m1), 17.0, true));
+        lines.push((format!("Made  {} in 2 h", pr.format_signed(m2, unit)), col(m2), 14.0, true));
         if let Some(run) = live {
             lines.push((format!("Map  {} · {} · {} ({}/h)", run.zone, crate::zones::fmt_duration(run.seconds()),
                                 pr.format_ex(run.value_ex, unit), pr.format_ex(run.per_hour(), unit)), DIM, 13.0, false));
         } else if let Some(z) = zone {
             lines.push((format!("Zone: {z}"), DIM, 13.0, false));
         }
-        lines.push((format!("1 h  {} · 3 h  {} ({}/h)", pr.format_ex(v1, unit), pr.format_ex(v3, unit), pr.format_ex(r3, unit)), DIM, 13.0, false));
-        lines.push((format!("Session  {}   ({}/h)", pr.format_ex(sess.total_ex, unit), pr.format_ex(sess.per_hour(), unit)), WHITE, 13.0, false));
-        lines.push((format!("Drops {}   Gold {}", sess.drops, sess.gold), WHITE, 13.0, false));
+        lines.push((format!("Seen on the ground  1 h {} · 2 h {}", pr.format_ex(v1, unit), pr.format_ex(v2, unit)), DIM, 13.0, false));
+        lines.push((format!("Drops {}   Gold {}", sess.drops, sess.gold), DIM, 13.0, false));
         for ev in sess.feed.iter().filter(|e| e.name != "Gold" && e.value_ex.unwrap_or(0.0) >= min_ex).take(7) {
             let val = ev.value_ex.map_or("?".into(), |v| pr.format_ex(v, unit));
             let hot = ev.value_ex.is_some_and(|v| v >= self.cfg.highlight_ex);
@@ -350,15 +356,24 @@ impl Painter<'_> {
     }
 
     /// What the open stash tab is worth, beside the grid (the HUD is hidden while the stash is open).
-    fn wealth_panel(&mut self, sum: &crate::stash::PanelSummary) {
+    fn wealth_panel(&mut self, sum: &crate::stash::PanelSummary, marks: &[crate::stash::CellMark]) {
         let pr = &self.sh.prices;
+        let (div, chaos) = pr.format_div_chaos(sum.total_ex);
+        let easy: f64 = marks.iter().filter(|m| m.panel == 0 && pr.sells_easily(&m.name, m.value_ex)).map(|m| m.value_ex).sum();
         let unit = self.cfg.display_unit.clone();
         let fmt = |ex: f64| pr.format_ex(ex, &unit);
         let floor = if sum.lower_bound() { "\u{2265} " } else { "" };
         let mut lines: Vec<(String, Color, f32, bool)> = vec![
-            ("Stash tab value".into(), GOLD, 15.0, true),
-            (format!("{floor}{}", fmt(sum.total_ex)), WHITE, 22.0, true),
+            ("If you sell this whole tab".into(), GOLD, 15.0, true),
+            (format!("{floor}{div}   \u{00b7}   {floor}{chaos}"), WHITE, 22.0, true),
         ];
+        if sum.total_ex > 0.0 {
+            let pct = 100.0 * easy / sum.total_ex;
+            let slow = sum.total_ex - easy;
+            lines.push(if pct >= 99.5 { ("everything in it trades a lot: easy to sell".into(), UP, 13.0, false) } else {
+                (format!("{pct:.0}% sells easily \u{00b7} {} in items that trade little", fmt(slow)), if pct < 60.0 { WARN } else { DIM }, 13.0, false)
+            });
+        }
         if sum.max_ex > sum.total_ex * 1.05 && sum.total_ex > 0.0 {
             lines.push((format!("up to {} if look-alike items are the pricier ones", fmt(sum.max_ex)), DIM, 12.0, false));
         }
@@ -445,7 +460,7 @@ pub fn render_stash_preview(sh: &Shared, bgra: &[u8], w: i32, h: i32, scan: &cra
     let mut p = Painter { cv: Canvas { w, h, px: &mut px }, fonts: &mut fonts, icons: &mut icons, sh, cfg: &cfg, rates };
     p.stash_borders(&scan.marks, cfg.highlight_ex.max(cfg.min_show_ex(&rates)));
     if let Some(sum) = &scan.panels[0] {
-        p.wealth_panel(sum);
+        p.wealth_panel(sum, &scan.marks);
     }
     drop(p);
     let mut raw = Vec::with_capacity((w * h * 4) as usize);
@@ -622,7 +637,7 @@ pub fn overlay_thread(sh: Arc<Shared>) {
             p.badge(it, pos);
         }
         if let Some(sum) = stash_sum.as_ref().filter(|_| stash_open) {
-            p.wealth_panel(sum); // instead of the HUD, which sits where the stash grid is
+            p.wealth_panel(sum, &marks); // instead of the HUD, which sits where the stash grid is
         } else if !stash_open {
             p.hud();
         }

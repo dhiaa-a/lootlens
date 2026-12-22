@@ -13,6 +13,7 @@ mod capture;
 mod clientlog;
 mod config;
 mod digits;
+mod earnings;
 mod draw;
 mod engine;
 mod follower;

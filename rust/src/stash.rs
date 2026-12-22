@@ -287,6 +287,16 @@ pub fn scan_grid(bgra: &[u8], w: i32, h: i32, g: &Grid, panel: usize, lib: &Icon
     GridScan { marks, summary }
 }
 
+/// Would the item under the cursor pop up a tooltip that covers other cells? (Also true for an item held
+/// in the hand.) Over an empty cell, or away from the grid, the whole panel is readable.
+pub fn cursor_on_item(bgra: &[u8], w: i32, h: i32, cx: f32, cy: f32) -> bool {
+    layout(w, h).iter().any(|g| {
+        let (c, r) = (((cx - g.x) / g.cell).floor(), ((cy - g.y) / g.cell).floor());
+        c >= 0.0 && r >= 0.0 && c < g.cols as f32 && r < g.rows as f32
+            && describe_cell(bgra, w, h, g.x + c * g.cell, g.y + r * g.cell, g.cell).is_some()
+    })
+}
+
 /// Which panels are open: [stash, inventory].
 pub fn panels_open(bgra: &[u8], w: i32, h: i32) -> [bool; 2] {
     let [a, b] = layout(w, h);

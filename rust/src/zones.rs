@@ -118,12 +118,6 @@ impl ZoneTracker {
         self.events.iter().filter(|e| now - e.0 <= window_s).map(|e| e.1).sum::<f64>() + 0.0 // + 0.0: an empty f64 sum is -0.0
     }
 
-    /// Value per hour over the last `window_s` (never extrapolates past the session start).
-    pub fn rate_last(&self, window_s: f64, session_start: f64, now: f64) -> f64 {
-        let span = window_s.min(now - session_start).max(60.0);
-        self.value_last(window_s, now) / (span / 3600.0)
-    }
-
     fn persist(&self, r: &ZoneRun) {
         let Some(p) = &self.path else { return };
         let new = !p.exists();
@@ -207,7 +201,6 @@ mod tests {
         assert_eq!(z.value_last(3600.0, now), 90.0);
         assert_eq!(z.value_last(3.0 * 3600.0, now), 190.0);
         // session is only 7600 s old, so a 3 h window is not extrapolated: 190 ex / (7600/3600 h)
-        assert!((z.rate_last(3.0 * 3600.0, 0.0, now) - 190.0 / (7600.0 / 3600.0)).abs() < 1e-6);
         assert_eq!(z.live(now).unwrap().end, now);
     }
 
