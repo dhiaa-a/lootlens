@@ -176,6 +176,7 @@ pub fn scanner_thread(sh: Arc<Shared>) {
     let mut hwnd: Option<isize> = None;
     let mut clip_seq = win::clipboard_seq();
     let mut scan_n = 0u64;
+    let mut recorder = crate::recorder::Recorder::from_args();
     let mut hover: Option<(String, Instant, bool)> = None; // tooltip key, since when, lookup requested
     let csv_path = app_dir().join("drops.csv");
     let csv_new = !csv_path.exists();
@@ -285,6 +286,8 @@ pub fn scanner_thread(sh: Arc<Shared>) {
             save_snapshot(&frame, &fr);
         }
 
+        let mut booked: Vec<String> = vec![];
+        let mut dropped: Vec<String> = vec![];
         // --- stash / inventory value borders ---------------------------------------------------
         scan_n += 1;
         if !cfg.stash_borders {
@@ -312,6 +315,7 @@ pub fn scanner_thread(sh: Arc<Shared>) {
                         let mut earnings = sh.earnings.lock();
                         for g in earnings.observe(&of(1), scan.panels[0].is_some(), now) {
                             log::info!("bags: {:+} {} = {:+.1} ex", g.qty, g.name, g.ex);
+                            booked.push(format!("{:+} {} = {:+.1} ex", g.qty, g.name, g.ex));
                         }
                     }
                     wealth.save_if_due(now, false);
@@ -358,6 +362,7 @@ pub fn scanner_thread(sh: Arc<Shared>) {
             let Some(p) = &t.payload else { continue };
             let ev = DropEvent { name: p.label.clone(), qty: t.qty, value_ex: p.value_ex, at: now };
             log::info!("drop: {}x {} = {:?} ex", ev.qty, ev.name, ev.value_ex);
+            dropped.push(format!("{}x {} = {:?} ex", ev.qty, ev.name, ev.value_ex));
             if let Some(f) = csv.as_mut() {
                 let rates = sh.prices.rates();
                 let div = ev.value_ex.filter(|_| rates.exalted > 0.0).map(|v| format!("{:.5}", v / rates.exalted)).unwrap_or_default();
@@ -388,9 +393,35 @@ pub fn scanner_thread(sh: Arc<Shared>) {
                 it
             })
             .collect();
+        let card_shown = card.as_ref().and_then(|c| c.payload.as_ref()).and_then(|p| p.lookup.clone());
         items.extend(card);
+        if let Some(rec) = recorder.as_mut() {
+            let hovered = shown.and_then(|id| tracker.track(id)).and_then(|t| t.payload.as_ref()).map(|p| format!("{} x{} = {:?} ex{}", p.label, p.qty, p.value_ex, if p.thin { " (thin)" } else { "" }));
+            let tooltip = fr.lines.iter().any(|l| l.text.to_lowercase().contains("item level"));
+            let marks = sh.marks.lock();
+            let totals = marks.panels.iter().map(|p| p.as_ref().map(|s| format!("{:.1} ex, {} priced, {} unidentified, {} unreadable", s.total_ex, s.priced, s.unidentified, s.unreadable))).collect::<Vec<_>>();
+            let events = [
+                ("hover", hovered.clone().unwrap_or_default()),
+                ("card", card_shown.as_ref().map(|c| format!("{} {:?}", c.title, c.state)).unwrap_or_default()),
+                ("noprice", if tooltip && hovered.is_none() && card_shown.is_none() { "tooltip without a price".to_string() } else { String::new() }),
+                ("drop", dropped.join("; ")),
+                ("bags", booked.join("; ")),
+                ("value", if marks.items.is_empty() { String::new() } else { format!("{totals:?}") }),
+            ];
+            let kinds = rec.due(&events, now);
+            if !kinds.is_empty() {
+                let info = serde_json::json!({
+                    "kinds": kinds, "zone": sh.hud.lock().zone.clone(), "cursor": [cursor.0, cursor.1], "hover": hovered, "card": card_shown.map(|c| format!("{c:?}")),
+                    "drops": dropped, "bags": booked, "totals": totals,
+                    "marks": marks.items.iter().map(|m| format!("{} r{} c{} {} {:?} {:.2} ex score {:.2} ties {}", if m.panel == 0 { "S" } else { "I" }, m.row, m.col, m.name, m.count, m.value_ex, m.score, m.ties)).collect::<Vec<_>>(),
+                    "detections": fr.dets.iter().map(|d| format!("{:?} {}x {} score {:.0} at {},{} from {:?}", d.kind, d.qty, d.name, d.score, d.line.x, d.line.y, d.line.text)).collect::<Vec<_>>(),
+                    "lines": fr.lines.iter().map(|l| serde_json::json!([l.x, l.y, l.w, l.h, l.text])).collect::<Vec<_>>(),
+                });
+                rec.save(&local_stamp(), &kinds, frame, info);
+            }
+        }
         sh.follow.lock().sync(items);
-        sh.hud.lock().status = format!("OCR {:.0} ms · {} lines", fr.ocr_ms, fr.lines.len());
+        sh.hud.lock().status = format!("OCR {:.0} ms · {} lines{}", fr.ocr_ms, fr.lines.len(), if recorder.is_some() { " · recording" } else { "" });
 
         let spent = t_start.elapsed();
         std::thread::sleep(Duration::from_millis(cfg.scan_interval_ms).saturating_sub(spent).max(Duration::from_millis(30)));

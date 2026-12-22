@@ -25,6 +25,7 @@ mod options;
 mod overlay;
 mod pipeline;
 mod prices;
+mod recorder;
 mod shared;
 mod smart;
 mod smooth;

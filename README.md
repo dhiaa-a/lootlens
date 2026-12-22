@@ -42,7 +42,8 @@ Other commands:
 .\run.ps1 --render-samples samples.png             # draw every badge/card variant to a PNG
 .\run.ps1 --stash-scan frame.png                   # recognise the stash/inventory items of a snapshot
 .\run.ps1 -Python                                  # the older Python build
-cd rust; cargo test --release                      # 91 tests
+.\run.ps1 --record                                 # also save what it saw and decided to ~/.lootlens/recordings (game window only, newest 300)
+cd rust; cargo test --release                      # 92 tests
 ```
 
 ## What it does
