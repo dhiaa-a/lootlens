@@ -1,0 +1,38 @@
+[package]
+name = "lootlens"
+version = "0.3.0"
+edition = "2024"
+description = "PoE2 dropped-loot price overlay"
+
+[dependencies]
+anyhow = "1"
+fontdue = "=0.8.0"
+crossbeam-channel = "0.5"
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
+image = { version = "0.25", default-features = false, features = ["png", "webp", "jpeg"] }
+log = "0.4"
+parking_lot = "0.12"
+rapidfuzz = "0.5"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2", features = ["json"] }
+
+[dependencies.windows]
+version = "0.61"
+features = [
+  "Foundation", "Foundation_Collections", "Globalization", "Graphics_Imaging", "Media_Ocr",
+  "Storage_Streams", "Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi",
+  "Win32_System_Com", "Win32_System_WinRT", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_UI_HiDpi",
+  "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_System_Performance", "Win32_System_Diagnostics_Debug", "Win32_System_SystemInformation", "Win32_Graphics_Dwm", "Win32_System_LibraryLoader",
+]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+debug = false
+
+[profile.dev]
+opt-level = 1

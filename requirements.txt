@@ -1,0 +1,16 @@
+PySide6-Essentials==6.12.1
+mss==10.2.0
+numpy==2.5.5
+pillow==13.0.0
+RapidFuzz==4.0.1
+requests==2.34.2
+winrt-runtime==4.2.1
+winrt-Windows.Foundation==4!10.0.28000.3231
+winrt-Windows.Foundation.Collections==4!10.0.28000.3231
+winrt-Windows.Globalization==4!10.0.28000.3231
+winrt-Windows.Graphics.Imaging==4!10.0.28000.3231
+winrt-Windows.Media.Ocr==4!10.0.28000.3231
+winrt-Windows.Storage.Streams==4!10.0.28000.3231
+opencv-python-headless==5.1.0.95
+dxcam==0.3.0
+pytest==9.2.0

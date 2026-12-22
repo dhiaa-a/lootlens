@@ -1,0 +1,331 @@
+//! Options window (egui). The root eframe window is a 2x2 off-screen host that
+//! polls for the "open options" hotkey; the options themselves live in a normal,
+//! opaque egui viewport, so no transparency tricks are involved.
+//!
+//! Tabs: **Settings**, **Maps** (per-zone profit history) and **Prices** (search the
+//! price list, biggest 7-day movers, most valuable) with thin-data warnings.
+
+use eframe::egui::{self, Color32, RichText};
+use parking_lot::Mutex;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use crate::config::UNITS;
+use crate::prices::{PKind, PriceEntry};
+use crate::shared::Shared;
+use crate::util::unix_now;
+use crate::valuation::THIN_EXCHANGE_DIV;
+use crate::zones::fmt_duration;
+
+const GOLD: Color32 = Color32::from_rgb(232, 184, 74);
+const UP: Color32 = Color32::from_rgb(110, 210, 120);
+const DOWN: Color32 = Color32::from_rgb(235, 95, 85);
+const WARN: Color32 = Color32::from_rgb(240, 170, 70);
+
+#[derive(Default)]
+struct PriceUi {
+    search: String,
+    mode: usize, // 0 search, 1 movers up, 2 movers down, 3 most valuable
+    rows: Vec<PriceEntry>,
+    rows_at: f64, // PriceBook.updated_at the snapshot was taken at
+}
+
+pub struct OptionsHost {
+    sh: Arc<Shared>,
+    show_options: Arc<AtomicBool>,
+    tab: Arc<AtomicUsize>,
+    prices_ui: Arc<Mutex<PriceUi>>,
+}
+
+impl OptionsHost {
+    pub fn new(sh: Arc<Shared>) -> Self {
+        // developer aids: open straight to a tab / search (used to screenshot the UI)
+        let tab = std::env::var("LOOTLENS_OPTIONS_TAB").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let mut pui = PriceUi::default();
+        if let Ok(q) = std::env::var("LOOTLENS_OPTIONS_SEARCH") {
+            pui.search = q;
+        }
+        if let Ok(m) = std::env::var("LOOTLENS_OPTIONS_MODE") {
+            pui.mode = m.parse().unwrap_or(0);
+        }
+        let open = std::env::var_os("LOOTLENS_OPEN_OPTIONS").is_some();
+        Self { sh, show_options: Arc::new(AtomicBool::new(open)), tab: Arc::new(AtomicUsize::new(tab)), prices_ui: Arc::new(Mutex::new(pui)) }
+    }
+
+    fn options_window(&mut self, ctx: &egui::Context) {
+        if !self.show_options.load(Ordering::Acquire) {
+            return;
+        }
+        let (sh, flag, tab, pui) = (self.sh.clone(), self.show_options.clone(), self.tab.clone(), self.prices_ui.clone());
+        ctx.show_viewport_deferred(
+            egui::ViewportId::from_hash_of("lootlens-options"),
+            egui::ViewportBuilder::default().with_title("LootLens options").with_inner_size([700.0, 640.0]).with_always_on_top(),
+            move |ctx, _class| {
+                let mut c = sh.cfg.read().clone();
+                let mut changed = false;
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.heading("LootLens");
+                        ui.add_space(12.0);
+                        for (i, name) in ["Settings", "Maps", "Prices", "Stash"].iter().enumerate() {
+                            if ui.selectable_label(tab.load(Ordering::Relaxed) == i, *name).clicked() {
+                                tab.store(i, Ordering::Relaxed);
+                            }
+                        }
+                    });
+                    ui.separator();
+                    match tab.load(Ordering::Relaxed) {
+                        1 => maps_tab(ui, &sh, &c.display_unit),
+                        2 => prices_tab(ui, &sh, &c.display_unit, &mut pui.lock()),
+                        3 => wealth_tab(ui, &sh, &c.display_unit),
+                        _ => changed |= settings_tab(ui, ctx, &sh, &flag, &mut c),
+                    }
+                });
+                if changed {
+                    *sh.cfg.write() = c;
+                    sh.save_cfg();
+                }
+                if ctx.input(|i| i.viewport().close_requested()) {
+                    flag.store(false, Ordering::Release);
+                }
+                ctx.request_repaint_after(Duration::from_millis(500)); // keep the Maps tab live
+            },
+        );
+    }
+}
+
+fn settings_tab(ui: &mut egui::Ui, ctx: &egui::Context, sh: &Shared, flag: &AtomicBool, c: &mut crate::config::Config) -> bool {
+    let mut changed = false;
+    ui.label(RichText::new("In game: Ctrl+Alt+U currency · M minimum value · [ ] badge lead · K item lookup").weak());
+    ui.add_space(8.0);
+    egui::Grid::new("opts").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+        ui.label("Show prices in");
+        egui::ComboBox::from_id_salt("unit").selected_text(c.display_unit.clone()).show_ui(ui, |ui| {
+            for u in UNITS {
+                changed |= ui.selectable_value(&mut c.display_unit, u.to_string(), u).changed();
+            }
+        });
+        ui.end_row();
+        ui.label("Only show items worth");
+        ui.horizontal(|ui| {
+            changed |= ui.add(egui::DragValue::new(&mut c.min_show_value).range(0.0..=100000.0).speed(0.5)).changed();
+            egui::ComboBox::from_id_salt("minunit").selected_text(c.min_show_unit.clone()).width(70.0).show_ui(ui, |ui| {
+                for u in ["ex", "c", "div"] {
+                    changed |= ui.selectable_value(&mut c.min_show_unit, u.to_string(), u).changed();
+                }
+            });
+        });
+        ui.end_row();
+        ui.label("Gold border from (ex)");
+        changed |= ui.add(egui::DragValue::new(&mut c.highlight_ex).range(0.0..=1_000_000.0).speed(1.0)).changed();
+        ui.end_row();
+        ui.label("Sound alert from (ex)");
+        ui.horizontal(|ui| {
+            changed |= ui.add(egui::DragValue::new(&mut c.alert_ex).range(0.0..=1_000_000.0).speed(1.0)).changed();
+            changed |= ui.checkbox(&mut c.alert_sound, "beep").changed();
+        });
+        ui.end_row();
+        ui.label("Badge motion lead (ms)");
+        changed |= ui.add(egui::Slider::new(&mut c.lead_ms, -40.0..=60.0)).changed();
+        ui.end_row();
+        ui.label("Hovered items");
+        changed |= ui.checkbox(&mut c.show_hover_badges, "price items I hover").changed();
+        changed |= ui.checkbox(&mut c.show_ground_badges, "floating prices on items on the ground").changed();
+        ui.end_row();
+        ui.label("Stash borders");
+        changed |= ui.checkbox(&mut c.stash_borders, "outline valuable items in stash / inventory").changed();
+        ui.end_row();
+        ui.label("Item lookup");
+        changed |= ui.checkbox(&mut c.lookup_enabled, "base & magic items via trade site").changed();
+        ui.end_row();
+        ui.label("Lookup delay (ms)");
+        changed |= ui.add(egui::DragValue::new(&mut c.lookup_dwell_ms).range(200..=5000).speed(20)).changed();
+        ui.end_row();
+        ui.label("ilvl window (+)");
+        changed |= ui.add(egui::DragValue::new(&mut c.lookup_ilvl_window).range(0..=20)).changed();
+        ui.end_row();
+    });
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        if ui.button("Done").clicked() {
+            flag.store(false, Ordering::Release);
+        }
+        if ui.button("Quit LootLens").clicked() {
+            sh.stop.store(true, Ordering::Release);
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
+        }
+    });
+    changed
+}
+
+fn maps_tab(ui: &mut egui::Ui, sh: &Shared, unit: &str) {
+    let now = unix_now();
+    let pr = &sh.prices;
+    let (live, hist, v1, v3, started) = {
+        let z = sh.zones.lock();
+        (z.live(now), z.history.clone(), z.value_last(3600.0, now), z.value_last(10800.0, now), sh.hud.lock().session.started)
+    };
+    let rate = |ex: f64, secs: f64| pr.format_ex(if secs < 60.0 { 0.0 } else { ex / (secs / 3600.0) }, unit);
+    ui.label(format!("Session: {} in {}   ·   last hour {}   ·   last 3 h {}",
+                     pr.format_ex(sh.hud.lock().session.total_ex, unit), fmt_duration(now - started), pr.format_ex(v1, unit), pr.format_ex(v3, unit)));
+    ui.label(RichText::new("Loot seen on the ground per run (picked up or not). Nothing is counted in hideouts and towns; visits under 20 s are not logged.").weak());
+    ui.add_space(6.0);
+    let best = hist.iter().filter(|r| !r.is_hideout()).map(|r| r.per_hour()).fold(0.0f64, f64::max);
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::Grid::new("maps").striped(true).num_columns(5).spacing([18.0, 4.0]).show(ui, |ui| {
+            for h in ["Zone", "When", "Time", "Value", "Per hour"] {
+                ui.label(RichText::new(h).strong());
+            }
+            ui.end_row();
+            let rows = live.iter().map(|r| (r, true)).chain(hist.iter().rev().take(60).map(|r| (r, false)));
+            for (r, is_live) in rows {
+                let star = !is_live && !r.is_hideout() && best > 0.0 && (r.per_hour() - best).abs() < 1e-9;
+                let name = RichText::new(format!("{}{}", r.zone, if is_live { "  (now)" } else { "" }));
+                ui.label(if r.is_hideout() { name.weak() } else if star { name.color(GOLD) } else { name });
+                ui.label(if is_live { "now".into() } else { crate::zones::fmt_ago(now - r.end) });
+                ui.label(fmt_duration(r.seconds()));
+                ui.label(pr.format_ex(r.value_ex, unit));
+                let ph = rate(r.value_ex, r.seconds());
+                ui.label(if star { RichText::new(ph).color(GOLD) } else { RichText::new(ph) });
+                ui.end_row();
+            }
+        });
+        if live.is_none() && hist.is_empty() {
+            ui.label("No runs yet: they appear as you change zones while the game is focused.");
+        }
+    });
+}
+
+fn wealth_tab(ui: &mut egui::Ui, sh: &Shared, unit: &str) {
+    let now = unix_now();
+    let pr = &sh.prices;
+    let (tabs, t) = {
+        let w = sh.wealth.lock();
+        (w.tabs.clone(), w.totals())
+    };
+    ui.label(format!("{} stash tabs seen  \u{00b7}  {}   \u{00b7}   inventory {}", t.tabs, pr.format_ex(t.stash_ex, unit), pr.format_ex(t.inventory_ex, unit)));
+    if t.change_ex.abs() >= 0.5 {
+        let up = t.change_ex > 0.0;
+        ui.label(RichText::new(format!("{}{} since your last visit to those tabs", if up { "+" } else { "\u{2212}" }, pr.format_ex(t.change_ex.abs(), unit)))
+            .color(if up { egui::Color32::from_rgb(110, 210, 120) } else { egui::Color32::from_rgb(235, 95, 85) }));
+    }
+    ui.label(RichText::new("Open a stash tab in game: every item LootLens can price (unit price \u{00d7} the stack size read from the cell) is added up and remembered. \
+        Figures are floors: gear and unrecognised items are not counted. Tabs are told apart by their contents.").weak());
+    ui.add_space(6.0);
+    let mut forget: Option<usize> = None;
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::Grid::new("wealth").striped(true).num_columns(6).spacing([16.0, 4.0]).show(ui, |ui| {
+            for h in ["Tab (its top stack)", "Value", "Change", "Items", "Seen", ""] {
+                ui.label(RichText::new(h).strong());
+            }
+            ui.end_row();
+            for (i, tab) in tabs.iter().enumerate() {
+                ui.label(&tab.label);
+                ui.label(format!("{}{}", if tab.lower_bound { "\u{2265} " } else { "" }, pr.format_ex(tab.value_ex, unit)));
+                let ch = tab.change_ex();
+                if ch.abs() >= 0.05 {
+                    let up = ch > 0.0;
+                    ui.label(RichText::new(format!("{}{}", if up { "+" } else { "\u{2212}" }, pr.format_ex(ch.abs(), unit)))
+                        .color(if up { egui::Color32::from_rgb(110, 210, 120) } else { egui::Color32::from_rgb(235, 95, 85) }));
+                } else {
+                    ui.label(RichText::new("\u{2013}").weak());
+                }
+                ui.label(format!("{} priced, {} not", tab.priced, tab.unpriced));
+                ui.label(crate::zones::fmt_ago(now - tab.seen));
+                if ui.small_button("forget").clicked() {
+                    forget = Some(i);
+                }
+                ui.end_row();
+            }
+        });
+        if tabs.is_empty() {
+            ui.label("No tabs yet: open a stash tab in game (and keep the mouse off the grid for a moment).");
+        }
+    });
+    ui.add_space(6.0);
+    if !tabs.is_empty() && ui.button("Forget all tabs").clicked() {
+        let mut w = sh.wealth.lock();
+        w.forget_all();
+        w.save_if_due(now, true);
+    }
+    if let Some(i) = forget {
+        let mut w = sh.wealth.lock();
+        w.forget(i);
+        w.save_if_due(now, true);
+    }
+}
+
+fn prices_tab(ui: &mut egui::Ui, sh: &Shared, unit: &str, st: &mut PriceUi) {
+    let pr = &sh.prices;
+    if st.rows.is_empty() || st.rows_at != pr.updated_at() {
+        st.rows = pr.snapshot();
+        st.rows_at = pr.updated_at();
+    }
+    ui.horizontal(|ui| {
+        ui.label("Search");
+        ui.add(egui::TextEdit::singleline(&mut st.search).desired_width(220.0).hint_text("item name"));
+        for (i, name) in ["Search", "Rising 7d", "Falling 7d", "Most valuable"].iter().enumerate() {
+            if ui.selectable_label(st.mode == i, *name).clicked() {
+                st.mode = i;
+            }
+        }
+    });
+    let q = st.search.trim().to_lowercase();
+    let reliable = |e: &&PriceEntry| e.volume >= if e.kind == PKind::Currency { THIN_EXCHANGE_DIV } else { 5.0 };
+    let mut rows: Vec<&PriceEntry> = match st.mode {
+        1 | 2 => st.rows.iter().filter(reliable).filter(|e| pr.to_exalted(e.divine) >= 1.0).collect(),
+        3 => st.rows.iter().filter(|e| e.kind != PKind::UniqueBase).collect(),
+        _ => st.rows.iter().filter(|e| !q.is_empty() && e.name.to_lowercase().contains(&q)).collect(),
+    };
+    match st.mode {
+        1 => rows.sort_by(|a, b| b.change_7d.partial_cmp(&a.change_7d).unwrap()),
+        2 => rows.sort_by(|a, b| a.change_7d.partial_cmp(&b.change_7d).unwrap()),
+        _ => rows.sort_by(|a, b| b.divine.partial_cmp(&a.divine).unwrap()),
+    }
+    if st.mode != 0 && !q.is_empty() {
+        rows.retain(|e| e.name.to_lowercase().contains(&q));
+    }
+    ui.label(RichText::new(match st.mode {
+        1 | 2 => "Movers exclude thin-data items (under 10 div traded) and items under 1 ex, which swing wildly.",
+        3 => "Highest-priced items first.",
+        _ => "Type part of an item name. ⚠ marks prices based on little trading: treat them as rough.",
+    }).weak());
+    ui.add_space(4.0);
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::Grid::new("prices").striped(true).num_columns(5).spacing([16.0, 3.0]).show(ui, |ui| {
+            for h in ["Item", "Price", "7 days", "Traded", "Type"] {
+                ui.label(RichText::new(h).strong());
+            }
+            ui.end_row();
+            for e in rows.iter().take(80) {
+                ui.label(&e.name);
+                ui.label(pr.format_ex(pr.to_exalted(e.divine), unit));
+                let col = if e.change_7d > 0.5 { UP } else if e.change_7d < -0.5 { DOWN } else { Color32::GRAY };
+                ui.label(RichText::new(format!("{:+.0}%", e.change_7d)).color(col));
+                let thin = e.volume < if e.kind == PKind::Currency { THIN_EXCHANGE_DIV } else { 5.0 };
+                let unit_txt = if e.kind == PKind::Currency { "div" } else { "listings" };
+                let t = RichText::new(format!("{}{:.0} {unit_txt}", if thin { "⚠ " } else { "" }, e.volume));
+                ui.label(if thin { t.color(WARN) } else { t });
+                ui.label(RichText::new(&e.category).weak());
+                ui.end_row();
+            }
+        });
+        if rows.is_empty() && (st.mode != 0 || !q.is_empty()) {
+            ui.label("Nothing matches.");
+        }
+    });
+}
+
+impl eframe::App for OptionsHost {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.sh.options_req.swap(false, Ordering::AcqRel) {
+            self.show_options.store(true, Ordering::Release);
+        }
+        if self.sh.stopping() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        self.options_window(ctx);
+        ctx.request_repaint_after(Duration::from_millis(60));
+    }
+}

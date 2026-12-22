@@ -1,0 +1,247 @@
+//! LootLens - PoE2 dropped-loot price overlay (Rust build).
+//!
+//!   lootlens                 run the overlay against Path of Exile 2
+//!   lootlens --scan IMAGE    run OCR + pricing once on a screenshot and print the result
+//!
+//! Test switches (never written to config.json):
+//!   --window-title T   attach to a window with this title instead of the game
+//!   --no-focus         don't require the game window to be focused
+//!   --no-exclude       let screenshots/OBS see the overlay
+
+mod actions;
+mod capture;
+mod clientlog;
+mod config;
+mod digits;
+mod draw;
+mod engine;
+mod follower;
+mod matcher;
+mod ncc;
+mod ocr;
+mod options;
+mod overlay;
+mod pipeline;
+mod prices;
+mod shared;
+mod smooth;
+mod stash;
+mod style;
+mod tracker;
+mod tooltip;
+mod trade;
+mod util;
+mod valuation;
+mod wealth;
+mod win;
+mod zones;
+
+use anyhow::Result;
+use std::sync::Arc;
+
+use config::Config;
+use matcher::ItemMatcher;
+use ocr::WindowsOcr;
+use pipeline::Pipeline;
+use prices::PriceBook;
+use shared::Shared;
+
+fn scan_image(path: &str, cfg: &Config) -> Result<()> {
+    WindowsOcr::init_thread();
+    let prices = PriceBook::new(util::app_dir().join("cache"), &cfg.league);
+    prices.refresh(cfg.price_refresh_minutes as f64 * 60.0, false);
+    let (bgra, w, h) = pipeline::load_bgra(path)?;
+    let pipe = Pipeline::new(WindowsOcr::new("en-US")?, ItemMatcher::new(&prices.names(), cfg.min_match_score), cfg.masks.clone());
+    let fr = pipe.process(&bgra, w, h);
+    println!("{} OCR lines in {:.0} ms; league {}; 1 div = {} ex", fr.lines.len(), fr.ocr_ms, prices.league(), prices.rates().exalted);
+    if std::env::args().any(|a| a == "--lines") {
+        for l in &fr.lines {
+            println!("  LINE @({:>4},{:>4}) {:>4}x{:<3} {:?}", l.x, l.y, l.w, l.h, l.text);
+        }
+    }
+    for d in &fr.dets {
+        let val = valuation::value_label(&prices, &d.name, d.qty, d.style)
+            .and_then(|p| p.value_ex)
+            .map(|v| prices.format_ex(v, "exalted"))
+            .unwrap_or_else(|| "-".into());
+        println!("  [{:?}/{:?}] {:>5} x {:<30} score {:5.1} {:>10}  @({},{})  ocr={:?}",
+                 d.kind, d.style, d.qty, d.name, d.score, val, d.line.x, d.line.y, d.line.text);
+    }
+    Ok(())
+}
+
+/// `--stash-scan IMAGE`: recognise the stash/inventory items of a screenshot and print the result.
+fn stash_scan_cli(path: &str, cfg: &Config) -> Result<()> {
+    let prices = Arc::new(PriceBook::new(util::app_dir().join("cache"), &cfg.league));
+    prices.refresh(cfg.price_refresh_minutes as f64 * 60.0, false);
+    let lib = engine::build_icon_lib(&prices).ok_or_else(|| anyhow::anyhow!("no icon library"))?;
+    let (bgra, w, h) = pipeline::load_bgra(path)?;
+    let t = std::time::Instant::now();
+    let [stash, inv] = stash::layout(w, h);
+    println!("grid scores: stash {:.1}, inventory {:.1} (open if >= {})", stash::grid_score(&bgra, w, h, &stash),
+             stash::grid_score(&bgra, w, h, &inv), stash::GRID_OPEN);
+    let scan = stash::scan_frame(&bgra, w, h, &lib, &|n| prices.exalted_value(n, 1));
+    println!("{} recognised cells in {:.0} ms", scan.marks.len(), t.elapsed().as_secs_f64() * 1000.0);
+    for (name, sum) in ["stash", "inventory"].iter().zip(&scan.panels) {
+        if let Some(s) = sum {
+            println!("{name}: {} priced, {} cells not priced ({} unidentified stacks), {} unreadable counts -> {}{} (up to {})", s.priced, s.unpriced, s.unidentified, s.unreadable,
+                     if s.lower_bound() { ">= " } else { "" }, prices.format_ex(s.total_ex, "divine"), prices.format_ex(s.max_ex, "divine"));
+        }
+    }
+    if std::env::args().any(|a| a == "--unpriced") {
+        // why are the stacks we could not price unknown? show the closest library icons
+        for (pi, g) in stash::layout(w, h).iter().enumerate() {
+            if scan.panels[pi].is_none() { continue; }
+            for r in 0..g.rows {
+                for c in 0..g.cols {
+                    let (x, y) = (g.x + c as f32 * g.cell, g.y + r as f32 * g.cell);
+                    if scan.marks.iter().any(|m| m.panel == pi && m.row == r && m.col == c) { continue; }
+                    let Some(desc) = stash::describe_cell(&bgra, w, h, x, y, g.cell) else { continue };
+                    let count = digits::read_count(&bgra, w, h, x, y, g.cell);
+                    if count == digits::Count::Single { continue; }
+                    let best: Vec<String> = lib.top(&desc, count.digits(), 3).iter().map(|(n, s)| format!("{n} {s:.2} [{}]", prices.exalted_value(n, 1).map_or("no price".to_string(), |v| prices.format_ex(v, "exalted")))).collect();
+                    println!("  UNPRICED [{}] r{r} c{c} {count:?}: {}", if pi == 0 { "S" } else { "I" }, best.join(" | "));
+                }
+            }
+        }
+    }
+    if let Some(i) = std::env::args().position(|a| a == "--preview") {
+        // draw the borders and the value panel over the screenshot, as the overlay does
+        let out = std::env::args().nth(i + 1).unwrap_or_else(|| "stash-preview.png".into());
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let sh = Shared::new(cfg.clone(), prices.clone(), tx, true);
+        {
+            // pretend the tab was seen before, so the "since your last visit" line has something to show
+            let mut wl = sh.wealth.lock();
+            if let Some(sum) = &scan.panels[0] {
+                let marks: Vec<&stash::CellMark> = scan.marks.iter().filter(|m| m.panel == 0).collect();
+                wl.observe_stash(sum, &marks, 1000.0);
+                let mut older = sum.clone();
+                older.total_ex *= 0.8;
+                wl.observe_stash(&older, &marks, 100000.0);
+                wl.observe_stash(sum, &marks, 200000.0);
+            }
+            if let Some(sum) = &scan.panels[1] {
+                wl.observe_inventory(sum, 200000.0);
+            }
+        }
+        overlay::render_stash_preview(&sh, &bgra, w, h, &scan, std::path::Path::new(&out));
+        println!("preview written to {out}");
+    }
+    let mut marks = scan.marks;
+    marks.sort_by(|a, b| b.value_ex.partial_cmp(&a.value_ex).unwrap());
+    for m in &marks {
+        let qty = match m.count {
+            digits::Count::Value(n) => format!("{n}x"),
+            digits::Count::Unreadable => "?x".into(),
+            digits::Count::Single => String::new(),
+        };
+        println!("  [{}] r{:<2} c{:<2} score {:.2} ties {:2}  {:>9} (max {:>9}) = {qty:>4} @ {:>8}  {}", if m.panel == 0 { "S" } else { "I" }, m.row, m.col, m.score,
+                 m.ties, prices.format_ex(m.value_ex, "exalted"), prices.format_ex(m.max_ex, "exalted"), prices.format_ex(m.unit_ex, "exalted"), m.name);
+    }
+    Ok(())
+}
+
+/// `--lookup BASE RARITY ILVL_MIN ILVL_MAX`: run one real trade-site lookup and print the card.
+fn lookup_cli(args: &[String], cfg: &Config) -> Result<()> {
+    let prices = PriceBook::new(util::app_dir().join("cache"), &cfg.league);
+    prices.refresh(cfg.price_refresh_minutes as f64 * 60.0, false);
+    let client = trade::TradeClient::new(&cfg.lookup_contact);
+    let rarity = if args.get(1).is_some_and(|r| r == "magic") { "magic" } else { "normal" };
+    let q = trade::LookupQuery {
+        base: args[0].clone(), rarity,
+        ilvl_min: args.get(2).and_then(|v| v.parse().ok()), ilvl_max: args.get(3).and_then(|v| v.parse().ok()), stats: vec![],
+    };
+    let rates = prices.rates();
+    let to_ex = |a: f64, c: &str| prices.currency_divine(c).map(|d| a * d * rates.exalted);
+    let card = client.lookup(&prices.league(), &q, q.base.clone(), &to_ex)?;
+    let f = |ex: f64| prices.format_ex(ex, "exalted");
+    println!("{:?}: {} listings, cheapest {} sampled", card.state, card.total, card.sampled);
+    println!("low {}  avg {}  high {}", f(card.low_ex), f(card.avg_ex), f(card.high_ex));
+    for c in &card.caution {
+        println!("caution: {c}");
+    }
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    util::init_logging();
+    win::set_dpi_aware();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let flag = |n: &str| args.iter().any(|a| a == n);
+    let value = |n: &str| args.iter().position(|a| a == n).and_then(|i| args.get(i + 1)).cloned();
+
+    let mut cfg = Config::load();
+    if let Some(i) = args.iter().position(|a| a == "--scan") {
+        return scan_image(args.get(i + 1).map(String::as_str).unwrap_or("frame.png"), &cfg);
+    }
+    if let Some(i) = args.iter().position(|a| a == "--stash-scan") {
+        return stash_scan_cli(args.get(i + 1).map(String::as_str).unwrap_or("frame.png"), &cfg);
+    }
+    if let Some(i) = args.iter().position(|a| a == "--render-samples") {
+        let prices = Arc::new(PriceBook::new(util::app_dir().join("cache"), &cfg.league));
+        prices.refresh(cfg.price_refresh_minutes as f64 * 60.0, false);
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let sh = Shared::new(cfg, prices, tx, true);
+        overlay::render_samples(&sh, std::path::Path::new(args.get(i + 1).map(String::as_str).unwrap_or("samples.png")));
+        return Ok(());
+    }
+    if let Some(i) = args.iter().position(|a| a == "--lookup") {
+        return lookup_cli(&args[i + 1..], &cfg);
+    }
+    let mut test_mode = false;
+    if let Some(t) = value("--window-title") {
+        cfg.window_title = t;
+        cfg.masks.clear(); // a fake window has no HUD to ignore
+        cfg.alert_sound = false;
+        test_mode = true;
+    }
+    if flag("--no-focus") {
+        cfg.require_focus = false;
+        test_mode = true;
+    }
+    if flag("--no-exclude") {
+        cfg.exclude_from_capture = false;
+        test_mode = true;
+    }
+
+    let prices = Arc::new(PriceBook::new(util::app_dir().join("cache"), &cfg.league));
+    if !prices.refresh(cfg.price_refresh_minutes as f64 * 60.0, false) {
+        log::error!("could not load prices from poe.ninja and no cache exists");
+    }
+    log::info!("prices: {}, {} items, 1 div = {} ex", prices.league(), prices.len(), prices.rates().exalted);
+
+    let (lookup_tx, lookup_rx) = crossbeam_channel::unbounded();
+    let sh = Shared::new(cfg, prices, lookup_tx, test_mode);
+    {
+        let s = sh.clone();
+        std::thread::Builder::new().name("lookup".into()).spawn(move || trade::lookup_worker(s, lookup_rx))?;
+    }
+    let (tx, rx) = crossbeam_channel::unbounded();
+    win::spawn_hotkeys(tx);
+    {
+        let (s, rx) = (sh.clone(), rx);
+        std::thread::Builder::new().name("actions".into()).spawn(move || actions::actions_thread(s, rx))?;
+    }
+    for (name, f) in [("capture", engine::capture_thread as fn(Arc<Shared>)), ("scanner", engine::scanner_thread),
+                      ("overlay", overlay::overlay_thread), ("prices", engine::refresh_thread), ("icons", engine::icons_thread)] {
+        let s = sh.clone();
+        std::thread::Builder::new().name(name.into()).spawn(move || f(s))?;
+    }
+
+    // The main thread hosts the options UI (egui needs the main thread).
+    let options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_title("LootLens host")
+            .with_decorations(false)
+            .with_taskbar(false)
+            .with_active(false)
+            .with_inner_size([2.0, 2.0])
+            .with_position([-32000.0, -32000.0]),
+        ..Default::default()
+    };
+    let shared = sh.clone();
+    let res = eframe::run_native("LootLens", options, Box::new(move |_cc| Ok(Box::new(options::OptionsHost::new(shared)))));
+    sh.stop.store(true, std::sync::atomic::Ordering::Release);
+    res.map_err(|e| anyhow::anyhow!("{e}"))
+}

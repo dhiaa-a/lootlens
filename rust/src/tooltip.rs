@@ -1,0 +1,291 @@
+//! Read an item tooltip (inventory / stash / ground hover) from OCR lines.
+//!
+//! PoE2 tooltips centre their text. An equipment tooltip contains an
+//! "Item Level: N" line; the lines stacked around it with the same centre form
+//! the tooltip. The first line is the header (name / base type) and its text
+//! colour gives the rarity; magic-blue lines are the mods.
+
+use regex::Regex;
+use std::sync::LazyLock;
+
+use crate::matcher::is_property_line;
+use crate::ocr::OcrLine;
+use crate::style::{Rarity, Rgb, label_colors, rarity_from_color};
+use crate::trade::{LookupQuery, TradeData};
+
+static ILVL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)item\s*level\s*[:;.]?\s*(\d{1,3})").unwrap());
+
+const MOD_BLUE: Rgb = [136.0, 136.0, 255.0];
+
+#[derive(Clone, Debug)]
+pub struct TooltipItem {
+    pub base: String,
+    pub rarity: Rarity,
+    pub ilvl: Option<i32>,
+    pub mods: Vec<(String, Vec<f64>)>, // (trade stat id, rolled numbers)
+    pub unmatched_mods: usize,
+    pub header: OcrLine,
+    pub left: i32, // extent of the tooltip text
+    pub right: i32,
+    pub top: i32,
+    pub bottom: i32,
+}
+
+fn is_blue(fg: Rgb) -> bool {
+    let d = ((fg[0] - MOD_BLUE[0]).powi(2) + (fg[1] - MOD_BLUE[1]).powi(2) + (fg[2] - MOD_BLUE[2]).powi(2)).sqrt();
+    d < 85.0
+}
+
+/// The first tooltip found (tests, or when the cursor position is unknown).
+#[cfg(test)]
+pub fn analyze(lines: &[OcrLine], bgra: &[u8], w: i32, h: i32, data: &TradeData) -> Option<TooltipItem> {
+    analyze_all(lines, bgra, w, h, data).into_iter().next()
+}
+
+/// Every equipment tooltip on screen. The game shows two when you hover gear (the hovered item and
+/// the one you have equipped), so callers must choose: see [`nearest`].
+pub fn analyze_all(lines: &[OcrLine], bgra: &[u8], w: i32, h: i32, data: &TradeData) -> Vec<TooltipItem> {
+    (0..lines.len()).filter(|&i| ILVL.is_match(&lines[i].text)).filter_map(|i| analyze_at(i, lines, bgra, w, h, data)).collect()
+}
+
+/// The tooltip belonging to the hovered item: the one whose panel is closest to the cursor.
+pub fn nearest(mut tips: Vec<TooltipItem>, cursor: (f32, f32)) -> Option<TooltipItem> {
+    let dist = |t: &TooltipItem| {
+        let dx = (t.left as f32 - cursor.0).max(0.0).max(cursor.0 - t.right as f32);
+        let dy = (t.top as f32 - cursor.1).max(0.0).max(cursor.1 - t.bottom as f32);
+        dx.hypot(dy)
+    };
+    tips.sort_by(|a, b| dist(a).partial_cmp(&dist(b)).unwrap());
+    tips.into_iter().next()
+}
+
+fn analyze_at(ai: usize, lines: &[OcrLine], bgra: &[u8], w: i32, h: i32, data: &TradeData) -> Option<TooltipItem> {
+    let anchor = &lines[ai];
+    let ilvl = ILVL.captures(&anchor.text).and_then(|c| c[1].parse().ok());
+
+    // The lines that share the anchor's centre line, stacked without big gaps.
+    let mut cand: Vec<&OcrLine> = lines.iter().filter(|l| (l.cx() - anchor.cx()).abs() <= 28.0 + 0.06 * l.w.max(anchor.w) as f32).collect();
+    cand.sort_by_key(|l| l.y);
+    let pos = cand.iter().position(|l| std::ptr::eq(*l, anchor))?;
+    let max_gap = (3.5 * anchor.h as f32).max(40.0);
+    let gap = |a: &OcrLine, b: &OcrLine| (b.y - (a.y + a.h)) as f32;
+    let (mut lo, mut hi) = (pos, pos);
+    while lo > 0 && gap(cand[lo - 1], cand[lo]) <= max_gap {
+        lo -= 1;
+    }
+    while hi + 1 < cand.len() && gap(cand[hi], cand[hi + 1]) <= max_gap {
+        hi += 1;
+    }
+    let chain = &cand[lo..=hi];
+
+    // Header: the top line (rare/unique items put the base type on the second line).
+    let mut base = None;
+    let mut header = chain[0];
+    for (i, l) in chain.iter().take(2).enumerate() {
+        if let Some(b) = data.find_base(&l.text) {
+            base = Some(b);
+            header = chain[i];
+            break;
+        }
+    }
+    let base = base?;
+    let (_, fg) = label_colors(bgra, w, h, header.x, header.y, header.w, header.h)?;
+    let rarity = rarity_from_color(fg);
+
+    let mut mods = Vec::new();
+    let mut unmatched = 0;
+    if rarity == Rarity::Magic {
+        for l in chain.iter().skip_while(|l| !std::ptr::eq(**l, header)).skip(1) {
+            if std::ptr::eq(*l, anchor) || is_property_line(&l.text) {
+                continue;
+            }
+            let Some((_, lf)) = label_colors(bgra, w, h, l.x, l.y, l.w, l.h) else { continue };
+            if !is_blue(lf) {
+                continue;
+            }
+            match data.match_stat(&l.text) {
+                Some((def, nums, _)) => mods.push((def.id.clone(), nums)),
+                None => unmatched += 1,
+            }
+        }
+    }
+    Some(TooltipItem {
+        base, rarity, ilvl, mods, unmatched_mods: unmatched, header: header.clone(),
+        left: chain.iter().map(|l| l.x).min()?, right: chain.iter().map(|l| l.x + l.w).max()?,
+        top: chain.iter().map(|l| l.y).min()?, bottom: chain.iter().map(|l| l.y + l.h).max()?,
+    })
+}
+
+impl TooltipItem {
+    /// Only normal (base) and magic items are looked up; rares need full mod evaluation.
+    pub fn query(&self, ilvl_window: i32) -> Option<LookupQuery> {
+        let rarity = match self.rarity {
+            Rarity::Normal => "normal",
+            Rarity::Magic => "magic",
+            _ => return None,
+        };
+        let stats: Vec<(String, Option<f64>)> = self.mods.iter().map(|(id, nums)| {
+            // comparable items roll at least ~90% of this value (single-number mods only)
+            let min = match nums.as_slice() {
+                [v] if *v > 0.0 => Some((v * 0.9).floor().max(1.0)),
+                _ => None,
+            };
+            (id.clone(), min)
+        }).collect();
+        // With recognised mods the mods define the comparison; otherwise bracket by item level.
+        let use_ilvl = stats.is_empty();
+        Some(LookupQuery {
+            base: self.base.clone(), rarity,
+            ilvl_min: self.ilvl.filter(|_| use_ilvl),
+            ilvl_max: self.ilvl.filter(|_| use_ilvl && ilvl_window >= 0).map(|i| i + ilvl_window),
+            stats,
+        })
+    }
+
+    pub fn title(&self) -> String {
+        let mut t = self.base.clone();
+        if let Some(i) = self.ilvl {
+            t += &format!(" · ilvl {i}");
+        }
+        if self.rarity == Rarity::Magic {
+            t += &format!(" · magic, {} mod{}", self.mods.len(), if self.mods.len() == 1 { "" } else { "s" });
+        }
+        t
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::trade::TradeData;
+    use serde_json::json;
+
+    fn data() -> TradeData {
+        TradeData::from_json(
+            &json!({"result": [{"id": "accessory", "entries": [{"type": "Heavy Belt"}, {"type": "Gold Ring"}]}]}),
+            &json!({"result": [{"id": "explicit", "entries": [
+                {"id": "explicit.stat_life", "text": "# to maximum Life", "type": "explicit"},
+                {"id": "explicit.stat_fire", "text": "#% to Fire Resistance", "type": "explicit"}]},
+                {"id": "implicit", "entries": [{"id": "implicit.stat_charm", "text": "Has # Charm Slots", "type": "implicit"}]}]}),
+        )
+    }
+
+    /// Image with a dark background where each line's box carries glyph-like stripes in its colour.
+    fn frame(lines: &[(OcrLine, [u8; 3])]) -> (Vec<u8>, i32, i32) {
+        let (w, h) = (1000, 800);
+        let mut img = vec![0u8; (w * h * 4) as usize];
+        for p in img.chunks_exact_mut(4) {
+            p[0] = 12;
+            p[1] = 12;
+            p[2] = 12;
+            p[3] = 255;
+        }
+        for (l, c) in lines {
+            for x in (l.x..l.x + l.w - 6).step_by(10) {
+                for y in l.y + 3..l.y + l.h - 3 {
+                    for xx in x..x + 5 {
+                        let p = ((y * w + xx) * 4) as usize;
+                        img[p] = c[2];
+                        img[p + 1] = c[1];
+                        img[p + 2] = c[0];
+                    }
+                }
+            }
+        }
+        (img, w, h)
+    }
+
+    fn tooltip(header: &str, header_col: [u8; 3], mods: &[&str]) -> (Vec<OcrLine>, Vec<u8>, i32, i32) {
+        // centre line at x=500, lines stacked with section gaps
+        let mut y = 100;
+        let mut spec: Vec<(OcrLine, [u8; 3])> = vec![];
+        let mut add = |t: &str, col: [u8; 3], y: &mut i32, gap: i32| {
+            let wd = 20 + t.len() as i32 * 9;
+            spec.push((OcrLine::new(t, 500 - wd / 2, *y, wd, 22), col));
+            *y += 22 + gap;
+        };
+        add(header, header_col, &mut y, 14);
+        add("Requires: Level 40", [127, 127, 127], &mut y, 6);
+        add("Item Level: 81", [127, 127, 127], &mut y, 14);
+        for m in mods {
+            add(m, [136, 136, 255], &mut y, 4);
+        }
+        let (img, w, h) = frame(&spec);
+        (spec.into_iter().map(|s| s.0).collect(), img, w, h)
+    }
+
+    #[test]
+    fn magic_item_with_mods() {
+        let (lines, img, w, h) = tooltip("Sturdy Heavy Belt of the Whale", [136, 136, 255], &["+60 to maximum Life", "+31% to Fire Resistance"]);
+        let t = analyze(&lines, &img, w, h, &data()).unwrap();
+        assert_eq!((t.base.as_str(), t.rarity, t.ilvl), ("Heavy Belt", Rarity::Magic, Some(81)));
+        assert_eq!(t.mods.len(), 2);
+        assert_eq!(t.mods[0], ("explicit.stat_life".to_string(), vec![60.0]));
+        let q = t.query(2).unwrap();
+        assert_eq!(q.rarity, "magic");
+        assert_eq!(q.stats, vec![("explicit.stat_life".to_string(), Some(54.0)), ("explicit.stat_fire".to_string(), Some(27.0))]);
+        assert_eq!((q.ilvl_min, q.ilvl_max), (None, None)); // mods define the comparison
+        assert_eq!(t.title(), "Heavy Belt · ilvl 81 · magic, 2 mods");
+    }
+
+    #[test]
+    fn normal_base_uses_ilvl_bracket() {
+        let (lines, img, w, h) = tooltip("Heavy Belt", [200, 200, 200], &["Has 2 Charm Slots"]);
+        let t = analyze(&lines, &img, w, h, &data()).unwrap();
+        assert_eq!((t.rarity, t.ilvl), (Rarity::Normal, Some(81)));
+        assert!(t.mods.is_empty()); // implicit mods of a normal base don't matter
+        let q = t.query(2).unwrap();
+        assert_eq!((q.rarity, q.ilvl_min, q.ilvl_max), ("normal", Some(81), Some(83)));
+        assert_eq!(t.query(-1).unwrap().ilvl_max, None);
+    }
+
+    #[test]
+    fn rare_and_unique_are_not_looked_up() {
+        let (lines, img, w, h) = tooltip("Heavy Belt", [255, 255, 119], &[]);
+        assert!(analyze(&lines, &img, w, h, &data()).unwrap().query(2).is_none());
+        let (lines, img, w, h) = tooltip("Heavy Belt", [175, 96, 37], &[]);
+        assert!(analyze(&lines, &img, w, h, &data()).unwrap().query(2).is_none());
+    }
+
+    #[test]
+    fn two_tooltips_pick_the_one_under_the_cursor() {
+        // gear hover: the hovered item (right) and the equipped comparison (left), each with its own Item Level line
+        let (mut a, img_a, w, h) = tooltip("Heavy Belt", [200, 200, 200], &[]);
+        let (b, _img_b, _, _) = tooltip("Gold Ring", [200, 200, 200], &[]);
+        a.extend(b.into_iter().map(|mut l| { l.x += 380; l }));
+        // paint the second panel's text too so colours can be read
+        let mut img = img_a;
+        for l in a.iter().filter(|l| l.x >= 380) {
+            for x in (l.x..l.x + l.w - 6).step_by(10) {
+                for y in l.y + 3..l.y + l.h - 3 {
+                    for xx in x..x + 5 {
+                        let p = ((y * w + xx) * 4) as usize;
+                        if p + 3 < img.len() { img[p] = 200; img[p + 1] = 200; img[p + 2] = 200; }
+                    }
+                }
+            }
+        }
+        let d = TradeData::from_json(&json!({"result": [{"id": "x", "entries": [{"type": "Heavy Belt"}, {"type": "Gold Ring"}]}]}), &json!({"result": []}));
+        let tips = analyze_all(&a, &img, w, h, &d);
+        assert_eq!(tips.len(), 2, "{tips:?}");
+        assert_eq!(nearest(tips.clone(), (500.0, 150.0)).unwrap().base, "Heavy Belt"); // cursor on the left panel
+        assert_eq!(nearest(tips, (880.0, 150.0)).unwrap().base, "Gold Ring"); // cursor on the right panel
+    }
+
+    #[test]
+    fn not_a_tooltip() {
+        let (mut lines, img, w, h) = tooltip("Heavy Belt", [200, 200, 200], &[]);
+        lines.retain(|l| !l.text.starts_with("Item Level"));
+        assert!(analyze(&lines, &img, w, h, &data()).is_none());
+        // chat text with an item-level-like phrase far from any tooltip centre is its own cluster: no base -> None
+        let chat = vec![OcrLine::new("Item Level: 81 selling", 20, 700, 300, 20)];
+        assert!(analyze(&chat, &img, w, h, &data()).is_none());
+    }
+
+    #[test]
+    fn unmatched_mods_are_counted() {
+        let (lines, img, w, h) = tooltip("Heavy Belt of the Whale", [136, 136, 255], &["+60 to maximum Life", "+9 to Mystery Stat Nobody Knows"]);
+        let t = analyze(&lines, &img, w, h, &data()).unwrap();
+        assert_eq!((t.mods.len(), t.unmatched_mods), (1, 1));
+    }
+}

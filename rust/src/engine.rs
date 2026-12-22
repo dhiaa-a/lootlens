@@ -1,0 +1,557 @@
+//! Worker threads.
+//!
+//! * `capture_thread`: owns the DXGI duplicator; wakes once per presented game
+//!   frame, feeds the follower, and serves full-frame requests from the scanner.
+//! * `scanner_thread`: ~4x/s OCR of a full frame, matching, pricing, drop tracking.
+//! * `refresh_thread`: hourly price refresh.
+
+use std::io::Write;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use crate::capture::{Acquired, Duplicator};
+use crate::clientlog::{ClientLogTail, find_client_log, parse_item_text};
+use crate::follower::{FollowItem, Source, make_template};
+use crate::matcher::{Detection, ItemMatcher, Kind};
+use crate::ncc::Gray;
+use crate::ocr::WindowsOcr;
+use crate::pipeline::Pipeline;
+use crate::prices::PKind;
+use crate::prices::PriceBook;
+use crate::shared::{FullFrame, GameWin, Marks, Shared};
+use crate::stash::IconLib;
+use crate::tracker::{DropEvent, DropTracker};
+use crate::util::{app_dir, now_s, unix_now};
+use crate::trade::{LOOKUP_ID, LookupCard, LookupEntry, LookupReq, LookupState, is_fresh};
+use crate::valuation::{PayKind, Payload, value_label};
+use crate::win;
+
+struct DupSource<'a> {
+    dup: &'a mut Duplicator,
+    ox: i32, // client origin inside the duplicated output
+    oy: i32,
+}
+
+impl Source for DupSource<'_> {
+    fn read(&mut self, x: i32, y: i32, w: i32, h: i32) -> Option<(Vec<u8>, i32, i32, i32, i32)> {
+        let r = self.dup.read(self.ox + x, self.oy + y, w, h)?;
+        Some((r.data, r.x - self.ox, r.y - self.oy, r.w, r.h))
+    }
+}
+
+pub fn capture_thread(sh: Arc<Shared>) {
+    let mut dup: Option<Duplicator> = None;
+    let mut warned = false;
+    let mut last_rect: Option<crate::win::Rect4> = None;
+    while !sh.stopping() {
+        let game = *sh.game.read();
+        let (Some(rect), true) = (game.rect, game.active) else {
+            if dup.is_some() || !sh.follow.lock().items.is_empty() {
+                sh.follow.lock().clear();
+                *sh.frame.lock() = Arc::new(Default::default());
+            }
+            std::thread::sleep(Duration::from_millis(40));
+            continue;
+        };
+        if last_rect != Some(rect) {
+            log::info!("game rect {:?} (hwnd {:?})", rect, game.hwnd);
+            last_rect = Some(rect);
+        }
+        let (cx, cy) = (rect.0 + rect.2 / 2, rect.1 + rect.3 / 2);
+        if dup.as_ref().is_none_or(|d| cx < d.desktop.left || cx >= d.desktop.right || cy < d.desktop.top || cy >= d.desktop.bottom) {
+            match Duplicator::new(cx, cy) {
+                Ok(d) => {
+                    log::info!("DXGI duplication started on output {}x{}", d.width, d.height);
+                    dup = Some(d);
+                    warned = false;
+                }
+                Err(e) => {
+                    if !warned {
+                        log::warn!("cannot duplicate the game's output: {e}");
+                        warned = true;
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                    continue;
+                }
+            }
+        }
+        let d = dup.as_mut().unwrap();
+        let (frame_t, new) = match d.acquire(20) {
+            Ok(Acquired::New(t)) => (t, true),
+            Ok(Acquired::Timeout) => (now_s(), false),
+            Err(e) => {
+                log::info!("duplication lost ({e}); recreating");
+                dup = None;
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+        };
+        let (ox, oy) = (rect.0 - d.desktop.left, rect.1 - d.desktop.top);
+        if sh.full_req.swap(false, Ordering::AcqRel) {
+            if let Some(r) = d.read(ox, oy, rect.2, rect.3) {
+                *sh.full_frame.lock() = Some(FullFrame { data: r.data, w: r.w, h: r.h });
+            }
+        }
+        let fr = {
+            let mut core = sh.follow.lock();
+            core.tick(&mut DupSource { dup: d, ox, oy }, (rect.2, rect.3), frame_t, new)
+        };
+        *sh.frame.lock() = Arc::new(fr);
+    }
+}
+
+pub fn refresh_thread(sh: Arc<Shared>) {
+    let mut waited = 0u64;
+    while !sh.stopping() {
+        std::thread::sleep(Duration::from_secs(1));
+        waited += 1;
+        let every = sh.cfg.read().price_refresh_minutes.max(5) * 60;
+        if waited >= every {
+            waited = 0;
+            sh.prices.refresh(every as f64, true);
+        }
+    }
+}
+
+fn local_stamp() -> String {
+    use windows::Win32::System::SystemInformation::GetLocalTime;
+    let t = unsafe { GetLocalTime() };
+    format!("{:04}{:02}{:02}-{:02}{:02}{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
+}
+
+fn local_iso() -> String {
+    let s = local_stamp();
+    format!("{}-{}-{} {}:{}:{}", &s[0..4], &s[4..6], &s[6..8], &s[9..11], &s[11..13], &s[13..15])
+}
+
+fn save_snapshot(f: &FullFrame, fr: &crate::pipeline::FrameResult) {
+    let dir = app_dir().join("snapshots");
+    let _ = std::fs::create_dir_all(&dir);
+    let stem = dir.join(format!("frame-{}", local_stamp()));
+    let mut rgb = Vec::with_capacity((f.w * f.h * 3) as usize);
+    for px in f.data.chunks_exact(4) {
+        rgb.extend_from_slice(&[px[2], px[1], px[0]]);
+    }
+    if let Some(img) = image::RgbImage::from_raw(f.w as u32, f.h as u32, rgb) {
+        let _ = img.save(stem.with_extension("png"));
+    }
+    let json = serde_json::json!({
+        "ocr_ms": fr.ocr_ms,
+        "lines": fr.lines.iter().map(|l| serde_json::json!({"text": l.text, "x": l.x, "y": l.y, "w": l.w, "h": l.h})).collect::<Vec<_>>(),
+        "detections": fr.dets.iter().map(|d| serde_json::json!({"name": d.name, "qty": d.qty, "score": d.score, "kind": format!("{:?}", d.kind), "text": d.line.text})).collect::<Vec<_>>(),
+    });
+    let _ = std::fs::write(stem.with_extension("json"), serde_json::to_string_pretty(&json).unwrap_or_default());
+    log::info!("snapshot saved: {}", stem.with_extension("png").display());
+}
+
+pub fn scanner_thread(sh: Arc<Shared>) {
+    WindowsOcr::init_thread();
+    let ocr = match WindowsOcr::new("en-US") {
+        Ok(o) => o,
+        Err(e) => {
+            log::error!("OCR unavailable: {e}");
+            sh.hud.lock().status = format!("OCR unavailable: {e}");
+            return;
+        }
+    };
+    let cfg0 = sh.cfg.read().clone();
+    let mut pipe = Pipeline::new(ocr, ItemMatcher::new(&[], cfg0.min_match_score), cfg0.masks.clone());
+    let mut tracker = DropTracker::new(1440.0);
+    let log_path = find_client_log(&cfg0.client_log);
+    let mut client_log = log_path.clone().map(ClientLogTail::new);
+    log::info!("Client.txt: {}", log_path.map_or("not found (zone tracking off)".into(), |p| p.display().to_string()));
+    let mut prices_version = -1.0;
+    let mut hwnd: Option<isize> = None;
+    let mut clip_seq = win::clipboard_seq();
+    let mut scan_n = 0u64;
+    let mut hover: Option<(String, Instant, bool)> = None; // tooltip key, since when, lookup requested
+    let csv_path = app_dir().join("drops.csv");
+    let csv_new = !csv_path.exists();
+    // test runs (fake window, screenshots) must not write into the real drop log
+    let mut csv = if sh.test_mode { None } else { std::fs::OpenOptions::new().create(true).append(true).open(&csv_path).ok() };
+    if csv_new {
+        if let Some(f) = csv.as_mut() {
+            let _ = writeln!(f, "time,league,item,qty,value_ex,value_div");
+        }
+    }
+
+    while !sh.stopping() {
+        let t_start = Instant::now();
+        let cfg = sh.cfg.read().clone();
+
+        // --- game window -----------------------------------------------------------------
+        if hwnd.is_none_or(|h| !win::is_window(h)) {
+            hwnd = win::find_window(&cfg.window_title);
+        }
+        let rect = hwnd.and_then(win::client_rect_screen).and_then(win::clamp_to_desktop);
+        let fg = win::foreground();
+        let own = sh.own_hwnds.lock().clone();
+        let ours = own.contains(&fg) || win::title_of(fg).starts_with("LootLens"); // overlay or options window
+        let active = rect.is_some() && (!cfg.require_focus || Some(fg) == hwnd || ours);
+        *sh.game.write() = GameWin { hwnd, rect, active };
+
+        // --- zone changes, reset, price updates ------------------------------------------
+        if let Some(cl) = client_log.as_mut() {
+            for z in cl.poll() {
+                log::info!("entered zone: {z}");
+                tracker.zone_changed();
+                sh.zones.lock().enter(&z, unix_now());
+            }
+            // app started mid-zone: open the visit once the game is really there
+            if let (true, Some(z)) = (active, &cl.zone) {
+                let mut zones = sh.zones.lock();
+                if zones.live(unix_now()).is_none() {
+                    zones.enter(z, unix_now());
+                }
+            }
+            sh.hud.lock().zone = cl.zone.clone();
+        }
+        if sh.reset_req.swap(false, Ordering::AcqRel) {
+            tracker.reset();
+            sh.hud.lock().session = Default::default();
+        }
+        if sh.prices.updated_at() != prices_version {
+            prices_version = sh.prices.updated_at();
+            pipe.matcher = ItemMatcher::new(&sh.prices.names(), cfg.min_match_score);
+            log::info!("matcher rebuilt with {} names", pipe.matcher.len());
+        }
+        pipe.masks = cfg.masks.clone();
+
+        // --- clipboard (Ctrl+C on an item in game) ----------------------------------------
+        let seq = win::clipboard_seq();
+        if seq != clip_seq {
+            clip_seq = seq;
+            if let Some(item) = win::clipboard_text().and_then(|t| parse_item_text(&t)) {
+                sh.hud.lock().clip = Some((clip_line(&sh, &item, &cfg.display_unit), unix_now()));
+            }
+        }
+
+        if !active {
+            sh.hud.lock().status = if hwnd.is_none() { "waiting for Path of Exile 2...".into() } else { "game not focused".into() };
+            if !sh.follow.lock().items.is_empty() {
+                sh.follow.lock().clear();
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            continue;
+        }
+
+        // --- grab a full frame from the capture thread, OCR it ---------------------------
+        sh.full_req.store(true, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_millis(800);
+        let frame = loop {
+            if let Some(f) = sh.full_frame.lock().take() {
+                break Some(f);
+            }
+            if Instant::now() > deadline || sh.stopping() {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        };
+        let Some(frame) = frame else {
+            sh.hud.lock().status = "no frames from the game (capture failed?)".into();
+            std::thread::sleep(Duration::from_millis(300));
+            continue;
+        };
+        tracker.set_frame_height(frame.h as f64);
+        let fr = pipe.process(&frame.data, frame.w, frame.h);
+        if sh.snap_req.swap(false, Ordering::AcqRel) {
+            save_snapshot(&frame, &fr);
+        }
+
+        // --- stash / inventory value borders ---------------------------------------------------
+        scan_n += 1;
+        if !cfg.stash_borders {
+            *sh.marks.lock() = Marks::default();
+        } else if scan_n % 2 == 0 {
+            let open = crate::stash::panels_open(&frame.data, frame.w, frame.h);
+            let scan = match sh.icon_lib.read().clone() {
+                Some(lib) if open[0] || open[1] => crate::stash::scan_frame(&frame.data, frame.w, frame.h, &lib, &|n| sh.prices.exalted_value(n, 1)),
+                _ => crate::stash::FrameScan { marks: vec![], panels: [None, None] },
+            };
+            // Remember what the open tab is worth. A tooltip hides cells, so only record while the
+            // cursor is off the panels (a hover would otherwise look like items disappearing).
+            if scan.panels.iter().any(|p| p.is_some()) {
+                let (cx, cy) = win::cursor_pos();
+                let origin = sh.game.read().rect.map_or((0, 0), |r| (r.0, r.1));
+                let (cx, cy) = ((cx - origin.0) as f32, (cy - origin.1) as f32);
+                let over = crate::stash::layout(frame.w, frame.h).iter().zip(&scan.panels).any(|(g, p)| {
+                    p.is_some() && cx >= g.x - 14.0 && cx <= g.x + g.cols as f32 * g.cell + 14.0 && cy >= g.y - 14.0 && cy <= g.y + g.rows as f32 * g.cell + 14.0
+                });
+                if !over {
+                    let now = unix_now();
+                    let mut wealth = sh.wealth.lock();
+                    if let Some(sum) = &scan.panels[0] {
+                        let marks: Vec<&crate::stash::CellMark> = scan.marks.iter().filter(|m| m.panel == 0).collect();
+                        wealth.observe_stash(sum, &marks, now);
+                    }
+                    if let Some(sum) = &scan.panels[1] {
+                        wealth.observe_inventory(sum, now);
+                    }
+                    wealth.save_if_due(now, false);
+                }
+            }
+            *sh.marks.lock() = Marks { items: scan.marks, at: Some(Instant::now()), open, panels: scan.panels };
+        }
+
+        // --- price, track, count -----------------------------------------------------------
+        let mut dets: Vec<Detection> = Vec::new();
+        let mut pays: Vec<Payload> = Vec::new();
+        for d in &fr.dets {
+            if let Some(p) = value_label(&sh.prices, &d.name, d.qty, d.style) {
+                dets.push(d.clone());
+                pays.push(p);
+            }
+        }
+        let now = unix_now();
+        let res = tracker.update(&dets, now);
+        let gray_half = Gray::half_from_bgra(&frame.data, frame.w as usize, frame.h as usize);
+        for (di, tid) in res.assigned.iter().enumerate() {
+            let Some(tid) = tid else { continue };
+            let Some(t) = tracker.track_mut(*tid) else { continue };
+            let mut p = pays[di].clone();
+            p.hover = t.kind == Kind::Hover;
+            if p.kind == PayKind::Currency {
+                p.qty = p.qty.max(t.qty);
+                if let Some(e) = sh.prices.get(&p.name) {
+                    let each = sh.prices.to_exalted(e.divine);
+                    p.each_ex = each;
+                    p.value_ex = Some(each * p.qty as f64);
+                    p.max_ex = each * p.qty as f64;
+                }
+            }
+            t.value_ex = p.value_ex;
+            t.payload = Some(p);
+            if t.last_seen == now {
+                t.tpl = make_template(&gray_half, t.x, t.y, t.w, t.h);
+            }
+        }
+        let safe = client_log.as_ref().is_some_and(|c| c.safe);
+        for id in res.confirmed.iter().filter(|_| !safe || sh.test_mode) {
+            let Some(t) = tracker.track(*id) else { continue };
+            let Some(p) = &t.payload else { continue };
+            let ev = DropEvent { name: p.label.clone(), qty: t.qty, value_ex: p.value_ex, at: now };
+            log::info!("drop: {}x {} = {:?} ex", ev.qty, ev.name, ev.value_ex);
+            if let Some(f) = csv.as_mut() {
+                let rates = sh.prices.rates();
+                let div = ev.value_ex.filter(|_| rates.exalted > 0.0).map(|v| format!("{:.5}", v / rates.exalted)).unwrap_or_default();
+                let _ = writeln!(f, "{},{},\"{}\",{},{},{}", local_iso(), sh.prices.league(), ev.name, ev.qty,
+                                 ev.value_ex.map(|v| format!("{v:.3}")).unwrap_or_default(), div);
+            }
+            if cfg.alert_sound && ev.value_ex.is_some_and(|v| v >= cfg.alert_ex) {
+                win::beep();
+            }
+            sh.zones.lock().add_drop(ev.value_ex.unwrap_or(0.0), if ev.name == "Gold" { ev.qty } else { 0 }, now);
+            sh.hud.lock().session.add(ev);
+        }
+
+        // --- hand the labels to the follower -------------------------------------------------
+        let (cx, cy) = win::cursor_pos();
+        let origin = sh.game.read().rect.map_or((0, 0), |r| (r.0, r.1));
+        let cursor = ((cx - origin.0) as f64, (cy - origin.1) as f64);
+        let card = tooltip_item(&sh, &cfg, &fr.lines, &frame, &gray_half, &mut hover);
+        let shown = if card.is_some() { None } else { hovered_track(&tracker.tracks, cursor, now) };
+        let mut items: Vec<FollowItem> = tracker
+            .tracks
+            .iter()
+            .filter(|t| t.kind != Kind::Hover || Some(t.id) == shown)
+            .filter(|t| t.tpl.is_some() && t.payload.as_ref().is_some_and(|p| p.kind != PayKind::Gold))
+            .map(|t| {
+                let mut it = FollowItem::new(t.id, t.x, t.y, t.w, t.h, t.tpl.clone(), t.payload.clone().map(Arc::new), t.kind == Kind::Hover);
+                it.misses = if t.last_seen == now { 0 } else { 1 };
+                it
+            })
+            .collect();
+        items.extend(card);
+        sh.follow.lock().sync(items);
+        sh.hud.lock().status = format!("OCR {:.0} ms · {} lines", fr.ocr_ms, fr.lines.len());
+
+        let spent = t_start.elapsed();
+        std::thread::sleep(Duration::from_millis(cfg.scan_interval_ms).saturating_sub(spent).max(Duration::from_millis(30)));
+    }
+}
+
+fn clip_line(sh: &Shared, item: &crate::clientlog::CopiedItem, unit: &str) -> String {
+    let p = &sh.prices;
+    if let Some(v) = p.exalted_value(&item.name, item.qty) {
+        let total = p.format_ex(v, unit);
+        return if item.qty > 1 {
+            format!("{}× {} = {} ({} ea)", item.qty, item.name, total, p.format_ex(v / item.qty as f64, unit))
+        } else {
+            format!("{}× {} = {}", item.qty, item.name, total)
+        };
+    }
+    if item.rarity == "Unique" {
+        if let Some(e) = p.get(&item.base).filter(|e| e.kind == PKind::UniqueBase) {
+            return format!("{} (unique, unidentified) up to {}", item.base, p.format_ex(p.to_exalted(e.divine), unit));
+        }
+    }
+    format!("{}: no poe.ninja price", item.name)
+}
+
+/// The one tooltip line that gets a price badge. Several can qualify at once: the name and the base
+/// type of a unique, the hovered item and the equipped one next to it, or the previous tooltip that
+/// is still remembered for a moment. Current beats remembered, then nearest to the cursor wins, with
+/// a base-type line only when there is no name line in the same tooltip.
+fn hovered_track(tracks: &[crate::tracker::Track], cursor: (f64, f64), now: f64) -> Option<u64> {
+    let key = |t: &crate::tracker::Track| {
+        let dx = (t.x - cursor.0).max(cursor.0 - (t.x + t.w)).max(0.0);
+        let dy = (t.y - cursor.1).max(cursor.1 - (t.y + t.h)).max(0.0);
+        let base = t.payload.as_ref().is_some_and(|p| p.kind == PayKind::UniqueBase);
+        (t.last_seen < now, dx.hypot(dy) + if base { 4.0 * t.h } else { 0.0 })
+    };
+    tracks.iter().filter(|t| t.kind == Kind::Hover && t.payload.is_some())
+        .min_by(|a, b| key(a).partial_cmp(&key(b)).unwrap()).map(|t| t.id)
+}
+
+/// Hovered base/magic item -> trade lookup card, anchored to the tooltip header.
+fn tooltip_item(
+    sh: &Shared, cfg: &crate::config::Config, lines: &[crate::ocr::OcrLine], frame: &FullFrame, gray_half: &Gray,
+    hover: &mut Option<(String, Instant, bool)>,
+) -> Option<FollowItem> {
+    let data = if cfg.lookup_enabled { sh.trade.read().clone() } else { None };
+    let tip = data.as_ref().and_then(|d| {
+        let tips = crate::tooltip::analyze_all(lines, &frame.data, frame.w, frame.h, d);
+        // with two tooltips (hovered + equipped comparison) use the one next to the cursor
+        let (cx, cy) = win::cursor_pos();
+        let origin = sh.game.read().rect.map_or((0, 0), |r| (r.0, r.1));
+        crate::tooltip::nearest(tips, ((cx - origin.0) as f32, (cy - origin.1) as f32))
+    });
+    let query = tip.as_ref().and_then(|t| t.query(cfg.lookup_ilvl_window));
+    let (Some(tip), Some(query)) = (tip, query) else {
+        *hover = None;
+        return None;
+    };
+    let key = query.key();
+    if hover.as_ref().is_none_or(|h| h.0 != key) {
+        *hover = Some((key.clone(), Instant::now(), false));
+    }
+    let h = hover.as_mut().unwrap();
+    let mut title = tip.title();
+    if tip.unmatched_mods > 0 {
+        title += &format!(" ({} unread)", tip.unmatched_mods);
+    }
+    if !h.2 && h.1.elapsed() >= Duration::from_millis(cfg.lookup_dwell_ms) {
+        h.2 = true;
+        let cached = sh.lookups.lock().get(&key).is_some_and(is_fresh);
+        if !cached {
+            sh.lookups.lock().insert(key.clone(), LookupEntry { card: LookupCard { title: title.clone(), state: LookupState::Pending, ..Default::default() }, at: Instant::now() });
+            log::info!("lookup requested: {key}");
+            let _ = sh.lookup_tx.send(LookupReq { key: key.clone(), title: title.clone(), query });
+        }
+    }
+    let mut card = sh.lookups.lock().get(&key).map(|e| e.card.clone())?;
+    card.extra_l = (tip.header.x - tip.left).max(0) as f32;
+    card.extra_r = (tip.right - (tip.header.x + tip.header.w)).max(0) as f32;
+    let hd = &tip.header;
+    let tpl = make_template(gray_half, hd.x as f64, hd.y as f64, hd.w as f64, hd.h as f64)?;
+    let mut it = FollowItem::new(LOOKUP_ID, hd.x as f64, hd.y as f64, hd.w as f64, hd.h as f64, Some(tpl), Some(Arc::new(Payload::lookup(card))), true);
+    it.misses = 0;
+    Some(it)
+}
+
+// ------------------------------------------------------------------ stash icons
+/// Download any missing item art (poe.ninja CDN, the same host as the prices), then build the
+/// recognition library. Returns None if there is nothing to build from.
+pub fn build_icon_lib(prices: &PriceBook) -> Option<IconLib> {
+    let srcs = prices.icon_sources();
+    if srcs.is_empty() {
+        return None;
+    }
+    let dir = prices.cache_dir().join("icons");
+    let _ = std::fs::create_dir_all(&dir);
+    let missing: Vec<_> = srcs.iter().filter(|s| !dir.join(&s.file).exists()).collect();
+    if !missing.is_empty() {
+        log::info!("downloading {} item icons (one-time, ~{} KB each)...", missing.len(), 3);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|sc| {
+            for _ in 0..4 {
+                sc.spawn(|| {
+                    let agent = prices.agent();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(s) = missing.get(i) else { break };
+                        let got = (|| -> anyhow::Result<()> {
+                            let mut bytes = Vec::new();
+                            std::io::Read::read_to_end(&mut agent.get(&s.url).call()?.into_reader(), &mut bytes)?;
+                            std::fs::write(dir.join(&s.file), bytes)?;
+                            Ok(())
+                        })();
+                        if let Err(e) = got {
+                            log::info!("icon {}: {e}", s.name);
+                        }
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                });
+            }
+        });
+    }
+    let mut lib = IconLib::new();
+    for s in &srcs {
+        if let Ok(img) = image::open(dir.join(&s.file)) {
+            lib.add(&s.name, &img.to_rgba8());
+        }
+    }
+    log::info!("stash icon library: {} icons", lib.len());
+    (lib.len() > 0).then_some(lib)
+}
+
+pub fn icons_thread(sh: Arc<Shared>) {
+    let mut built_for = 0usize;
+    while !sh.stopping() {
+        let n = sh.prices.icon_sources().len();
+        if n > 0 && n != built_for && sh.cfg.read().stash_borders {
+            if let Some(lib) = build_icon_lib(&sh.prices) {
+                *sh.icon_lib.write() = Some(Arc::new(lib));
+                built_for = n;
+            }
+        }
+        for _ in 0..30 {
+            if sh.stopping() {
+                return;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::style::Style;
+    use crate::ocr::OcrLine;
+
+    fn tooltip(name: &str, kind: PayKind, x: i32, y: i32) -> (Detection, PayKind) {
+        (Detection { name: name.into(), qty: 1, score: 100.0, line: OcrLine::new(name, x, y, 200, 24), kind: Kind::Hover, style: Style::Unique }, kind)
+    }
+
+    fn tracker(tips: &[(Detection, PayKind)], now: f64) -> DropTracker {
+        let mut t = DropTracker::new(1440.0);
+        let dets: Vec<Detection> = tips.iter().map(|p| p.0.clone()).collect();
+        let ids = t.update(&dets, now).assigned;
+        for (id, (d, kind)) in ids.iter().zip(tips) {
+            let mut p = Payload::gold(1);
+            (p.name, p.kind) = (d.name.clone(), *kind);
+            t.track_mut(id.unwrap()).unwrap().payload = Some(p);
+        }
+        t
+    }
+
+    #[test]
+    fn only_one_hover_badge_at_a_time() {
+        let name = |t: &DropTracker, cur, now| hovered_track(&t.tracks, cur, now).map(|id| t.track(id).unwrap().name.clone());
+        // unique: name line and base line of the same tooltip -> the name, even with the cursor below both
+        let t = tracker(&[tooltip("Temporalis", PayKind::Unique, 1000, 400), tooltip("Silk Robe", PayKind::UniqueBase, 1000, 430)], 1.0);
+        assert_eq!(name(&t, (1100.0, 800.0), 1.0).as_deref(), Some("Temporalis"));
+        // hovered item and the equipped one beside it -> the one next to the cursor
+        let t = tracker(&[tooltip("Temporalis", PayKind::Unique, 300, 400), tooltip("Astramentis", PayKind::Unique, 1500, 400)], 1.0);
+        assert_eq!(name(&t, (1600.0, 700.0), 1.0).as_deref(), Some("Astramentis"));
+        // moved on to another item: the remembered tooltip loses even when it is closer
+        let mut t = tracker(&[tooltip("Chaos Orb", PayKind::Currency, 1000, 400)], 1.0);
+        let next = tooltip("Vaal Orb", PayKind::Currency, 1500, 900);
+        let id = t.update(&[next.0], 1.5).assigned[0].unwrap();
+        t.track_mut(id).unwrap().payload = Some(Payload::gold(1));
+        assert_eq!(name(&t, (1100.0, 450.0), 1.5).as_deref(), Some("Vaal Orb"));
+        assert_eq!(name(&DropTracker::new(1440.0), (0.0, 0.0), 1.0), None);
+    }
+}
