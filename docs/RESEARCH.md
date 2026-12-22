@@ -187,3 +187,12 @@ check suggest screen reading at the least. Memory reading can't be ruled out, an
 3. Hover price check on inventory tooltips (same OCR applied to the tooltip region).
 4. Expedition and Ritual reward pricing, stash value via the official OAuth API.
 5. Packaging with PyInstaller into a single exe.
+
+### Findings from the first self-check recordings (2026-12-22)
+- Recordings are JPEG (quality 88): stack digits and some labels read worse in a replay than they did live. Compare with the JSON next to
+  the picture before calling a difference a regression.
+- Unique tooltip headers are brighter than ground labels, so their colour was not taken for "unique" and Foxshade got no price.
+- OCR reads the slash of `2/20` as a 1 (`2120`) or returns the number apart from its label; both are undone.
+- The digit 8 was harvested from recordings (five equal copies), not from a lossless frame; up to 4 px of difference are tolerated.
+- A counted drop that was picked up used to swallow the next drop of the same item nearby; it is now remembered for 30 s and a short distance only.
+- Currency tab slots 14, 19, 20, 31 and 36 were empty, so what they hold is not in the table (they fall back to icon matching; 31 is assumed Perfect Chaos).

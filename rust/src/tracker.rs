@@ -45,10 +45,23 @@ impl Track {
     }
 }
 
+/// How long a label that vanished in the middle of the screen may come back as the same drop.
+const COVERED_S: f64 = 30.0;
+
 #[derive(Default, Debug)]
 pub struct UpdateResult {
     pub confirmed: Vec<u64>,         // tracks that just reached the confirmation threshold
     pub assigned: Vec<Option<u64>>,  // detection index -> track id (None if it was a duplicate reading)
+}
+
+/// A counted label that is no longer on screen.
+struct Ghost {
+    name: String,
+    qty: u32,
+    x: f64, // world position
+    y: f64,
+    seen: f64,
+    left: bool, // it scrolled off the edge; otherwise it was picked up or covered
 }
 
 pub struct DropTracker {
@@ -58,7 +71,8 @@ pub struct DropTracker {
     max_jump: f64,
     max_shift: f64,
     pub tracks: Vec<Track>,
-    ghosts: Vec<(String, f64, f64, f64)>, // name, world x, world y, last seen
+    ghosts: Vec<Ghost>,
+    frame_h: f64,
     pub cam_x: f64,
     pub cam_y: f64,
     next_id: u64,
@@ -67,12 +81,13 @@ pub struct DropTracker {
 impl DropTracker {
     pub fn new(frame_h: f64) -> Self {
         let mut t = Self { confirm_hits: 2, ttl_s: 2.0, ghost_s: 600.0, max_jump: 0.0, max_shift: 0.0, tracks: vec![],
-                           ghosts: vec![], cam_x: 0.0, cam_y: 0.0, next_id: 1 };
+                           ghosts: vec![], cam_x: 0.0, cam_y: 0.0, next_id: 1, frame_h };
         t.set_frame_height(frame_h);
         t
     }
 
     pub fn set_frame_height(&mut self, h: f64) {
+        self.frame_h = h;
         self.max_jump = 0.12 * h; // max label movement between frames (after shift)
         self.max_shift = 0.35 * h; // max camera movement between frames
     }
@@ -199,12 +214,14 @@ impl DropTracker {
             if now - t.last_seen <= ttl {
                 alive.push(t);
             } else if t.counted {
-                self.ghosts.push((t.name.clone(), t.cx() - cam_x, t.cy() - cam_y, t.last_seen));
+                let (w, h) = (self.frame_h * 16.0 / 9.0, self.frame_h);
+                let left = t.cx() < 0.12 * w || t.cx() > 0.88 * w || t.cy() < 0.12 * h || t.cy() > 0.8 * h;
+                self.ghosts.push(Ghost { name: t.name.clone(), qty: t.qty, x: t.cx() - cam_x, y: t.cy() - cam_y, seen: t.last_seen, left });
             }
         }
         self.tracks = alive;
         let gs = self.ghost_s;
-        self.ghosts.retain(|g| now - g.3 <= gs);
+        self.ghosts.retain(|g| now - g.seen <= if g.left { gs } else { COVERED_S });
         res
     }
 
@@ -221,11 +238,13 @@ impl DropTracker {
         let (wx, wy) = (t.cx() - self.cam_x, t.cy() - self.cam_y);
         let mut best: Option<(usize, f64)> = None;
         for (i, g) in self.ghosts.iter().enumerate() {
-            if g.0 != t.name {
+            // a bigger stack than the one remembered is another drop (a smaller one can be a lost "14x")
+            if g.name != t.name || t.qty > g.qty {
                 continue;
             }
-            let d = (wx - g.1).hypot(wy - g.2);
-            if d <= 3.0 * self.max_jump && best.is_none_or(|b| d < b.1) {
+            let d = (wx - g.x).hypot(wy - g.y);
+            let reach = if g.left { 3.0 } else { 0.5 };
+            if d <= reach * self.max_jump && best.is_none_or(|b| d < b.1) {
                 best = Some((i, d));
             }
         }
@@ -323,6 +342,24 @@ mod tests {
         tr.update(&[], 3.0);
         assert!(tr.update(&[g("Divine Orb", 505, 498)], 5.0).confirmed.is_empty());
         assert!(tr.update(&[g("Divine Orb", 505, 498)], 5.4).confirmed.is_empty());
+    }
+
+    #[test]
+    fn the_next_drop_of_a_picked_up_item_counts() {
+        // seen live: 1 then 2 exalts, 14 then 14 splinters, all picked up; the second ones were taken for the first
+        let mut tr = DropTracker::new(1440.0);
+        let drop = |tr: &mut DropTracker, x, q, t| {
+            tr.update(&[det("Exalted Orb", x, 600, q, Kind::Ground)], t);
+            tr.update(&[det("Exalted Orb", x, 600, q, Kind::Ground)], t + 0.3).confirmed.len()
+        };
+        assert_eq!(drop(&mut tr, 1200, 1, 0.0), 1);
+        tr.update(&[], 5.0);
+        assert_eq!(drop(&mut tr, 1200, 2, 6.0), 1); // bigger stack
+        tr.update(&[], 12.0);
+        assert_eq!(drop(&mut tr, 1500, 2, 13.0), 1); // elsewhere
+        tr.update(&[], 20.0);
+        tr.update(&[], 80.0);
+        assert_eq!(drop(&mut tr, 1500, 2, 81.0), 1); // much later
     }
 
     #[test]

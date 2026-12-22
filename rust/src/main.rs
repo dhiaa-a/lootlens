@@ -95,7 +95,7 @@ fn stash_scan_cli(path: &str, cfg: &Config) -> Result<()> {
     let [stash, inv] = stash::layout(w, h);
     println!("grid scores: stash {:.1}, inventory {:.1} (open if >= {})", stash::grid_score(&bgra, w, h, &stash),
              stash::grid_score(&bgra, w, h, &inv), stash::GRID_OPEN);
-    let scan = stash::scan_frame(&bgra, w, h, &lib, &|n| prices.exalted_value(n, 1));
+    let scan = stash::scan_frame(&bgra, w, h, &lib, true, &|n| prices.exalted_value(n, 1));
     println!("{} recognised cells in {:.0} ms", scan.marks.len(), t.elapsed().as_secs_f64() * 1000.0);
     for (name, sum) in ["stash", "inventory"].iter().zip(&scan.panels) {
         if let Some(s) = sum {

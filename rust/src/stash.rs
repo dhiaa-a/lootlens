@@ -291,11 +291,84 @@ pub fn scan_grid(bgra: &[u8], w: i32, h: i32, g: &Grid, panel: usize, lib: &Icon
 /// Would the item under the cursor pop up a tooltip that covers other cells? (Also true for an item held
 /// in the hand.) Over an empty cell, or away from the grid, the whole panel is readable.
 pub fn cursor_on_item(bgra: &[u8], w: i32, h: i32, cx: f32, cy: f32) -> bool {
-    layout(w, h).iter().any(|g| {
+    layout(w, h).into_iter().chain(currency_slots(h).into_iter().map(|s| s.0)).any(|g| {
         let (c, r) = (((cx - g.x) / g.cell).floor(), ((cy - g.y) / g.cell).floor());
         c >= 0.0 && r >= 0.0 && c < g.cols as f32 && r < g.rows as f32
             && describe_cell(bgra, w, h, g.x + c * g.cell, g.y + r * g.cell, g.cell).is_some()
     })
+}
+
+/// Item slots of the currency stash tab, which has its own layout: top-left corners at 1440p of the 70 px
+/// square centred in each frame, and the item the slot is reserved for ("" = holds anything, or not seen yet).
+const CURRENCY: &[(f32, &[(f32, &str)])] = &[
+    (204.5, &[(50.0, "Orb of Transmutation"), (131.0, "Greater Orb of Transmutation"), (211.5, "Perfect Orb of Transmutation"),
+              (320.0, "Orb of Alchemy"), (410.0, "Vaal Orb"), (500.0, "Orb of Annulment"),
+              (607.5, "Lesser Jeweller's Orb"), (688.5, "Greater Jeweller's Orb"), (770.5, "Perfect Jeweller's Orb")]),
+    (294.5, &[(50.0, "Orb of Augmentation"), (131.0, "Greater Orb of Augmentation"), (211.5, "Perfect Orb of Augmentation"),
+              (320.0, "Orb of Chance"), (410.0, "Fracturing Orb"), (500.0, ""), (770.5, "Artificer's Orb")]),
+    (384.5, &[(50.0, "Regal Orb"), (131.0, "Greater Regal Orb"), (211.5, "Perfect Regal Orb"), (364.5, ""), (454.0, "")]),
+    (412.0, &[(589.5, "Arcanist's Etcher"), (679.5, "Armourer's Scrap"), (770.5, "Blacksmith's Whetstone")]),
+    (474.5, &[(50.0, "Exalted Orb"), (131.0, "Greater Exalted Orb"), (211.5, "Perfect Exalted Orb")]),
+    (502.0, &[(679.5, "Glassblower's Bauble"), (770.5, "Gemcutter's Prism")]),
+    (564.5, &[(50.0, "Chaos Orb"), (131.0, "Greater Chaos Orb"), (211.5, "Perfect Chaos Orb")]),
+    (619.5, &[(770.5, "Scroll of Wisdom")]),
+    (736.0, &[(275.0, "Transmutation Shard"), (365.0, "Regal Shard"), (455.0, "Chance Shard"), (545.0, "")]),
+    (835.5, &[(167.0, ""), (248.0, ""), (329.0, ""), (410.0, ""), (491.0, ""), (572.0, ""), (653.0, "")]),
+    (916.5, &[(167.0, ""), (248.0, ""), (329.0, ""), (410.0, ""), (491.0, ""), (572.0, ""), (653.0, "")]),
+];
+
+pub fn currency_slots(h: i32) -> Vec<(Grid, &'static str)> {
+    let s = h as f32 / REF_H;
+    CURRENCY.iter().flat_map(|(y, xs)| xs.iter().map(move |(x, name)| (Grid { x: x * s, y: y * s, cell: 70.0 * s, cols: 1, rows: 1 }, *name))).collect()
+}
+
+/// The currency tab, if that is what the open stash shows. The icons only have to confirm the layout (most
+/// reserved slots look like their item); what a slot holds, tier included, then follows from its place.
+pub fn scan_currency(bgra: &[u8], w: i32, h: i32, lib: &IconLib, price_ex: &dyn Fn(&str) -> Option<f64>) -> Option<GridScan> {
+    let mut all = GridScan { marks: vec![], summary: PanelSummary::default() };
+    let (mut filled, mut confirmed) = (0, 0);
+    for (i, (g, name)) in currency_slots(h).iter().enumerate() {
+        let s = &mut all.summary;
+        if name.is_empty() {
+            let one = scan_grid(bgra, w, h, g, 0, lib, price_ex);
+            s.priced += one.summary.priced;
+            s.unpriced += one.summary.unpriced;
+            s.unidentified += one.summary.unidentified;
+            s.unreadable += one.summary.unreadable;
+            s.total_ex += one.summary.total_ex;
+            s.max_ex += one.summary.max_ex;
+            all.marks.extend(one.marks.into_iter().map(|m| CellMark { col: i, ..m }));
+            continue;
+        }
+        let Some(desc) = describe_cell(bgra, w, h, g.x, g.y, g.cell) else { continue };
+        // these slots always print a number, so none found means it was not read
+        let count = match digits::read_count(bgra, w, h, g.x, g.y, g.cell) {
+            Count::Single => Count::Unreadable,
+            c => c,
+        };
+        let looks = lib.candidates(&desc, count.digits(), TIE);
+        let score = looks.first().map_or(0.0, |l| l.1);
+        filled += 1;
+        confirmed += (score >= 0.5 && looks.iter().any(|l| l.0 == *name)) as usize;
+        let Some(unit) = price_ex(name) else {
+            s.unpriced += 1;
+            continue;
+        };
+        let (qty, value) = (count.qty(), unit * count.qty() as f64);
+        s.unreadable += (count == Count::Unreadable) as usize;
+        s.priced += 1;
+        s.total_ex += value;
+        s.max_ex += value;
+        all.marks.push(CellMark { x: g.x, y: g.y, size: g.cell, panel: 0, col: i, row: 0, name: name.to_string(), count, qty, unit_ex: unit,
+                                  value_ex: value, max_ex: value, ties: 1, score });
+    }
+    if confirmed < 5 || confirmed * 10 < filled * 7 {
+        return None;
+    }
+    let mut top: Vec<&CellMark> = all.marks.iter().collect();
+    top.sort_by(|a, b| b.value_ex.partial_cmp(&a.value_ex).unwrap());
+    all.summary.top = top.into_iter().take(5).map(|m| (m.name.clone(), m.qty, m.value_ex)).collect();
+    Some(all)
 }
 
 /// Which panels are open: [stash, inventory].
@@ -305,11 +378,14 @@ pub fn panels_open(bgra: &[u8], w: i32, h: i32) -> [bool; 2] {
 }
 
 /// Scan both panels (only the ones whose grid is visible).
-pub fn scan_frame(bgra: &[u8], w: i32, h: i32, lib: &IconLib, price_ex: &dyn Fn(&str) -> Option<f64>) -> FrameScan {
+pub fn scan_frame(bgra: &[u8], w: i32, h: i32, lib: &IconLib, stash_titled: bool, price_ex: &dyn Fn(&str) -> Option<f64>) -> FrameScan {
     let mut out = FrameScan { marks: vec![], panels: [None, None] };
     for (i, g) in layout(w, h).iter().enumerate() {
         if grid_score(bgra, w, h, g) >= GRID_OPEN {
             let scan = scan_grid(bgra, w, h, g, i, lib, price_ex);
+            out.marks.extend(scan.marks);
+            out.panels[i] = Some(scan.summary);
+        } else if let Some(scan) = (i == 0 && stash_titled).then(|| scan_currency(bgra, w, h, lib, price_ex)).flatten() {
             out.marks.extend(scan.marks);
             out.panels[i] = Some(scan.summary);
         }
@@ -422,7 +498,7 @@ mod tests {
         let price = |n: &str| match n {
             "Item 3" => Some(100.0), "Item 7" => Some(2.0), "Twin A" => Some(300.0), "Twin B" => Some(1.0), _ => Some(0.5),
         };
-        let marks = scan_frame(&f, w, h, &lib, &price).marks;
+        let marks = scan_frame(&f, w, h, &lib, false, &price).marks;
         assert_eq!(marks.len(), 3, "{marks:?}");
         let by = |r: usize, c: usize| marks.iter().find(|m| m.x == stash.x + c as f32 * 70.0 && m.y == stash.y + r as f32 * 70.0).unwrap();
         assert_eq!((by(0, 0).name.as_str(), by(0, 0).value_ex), ("Item 3", 100.0));
@@ -447,7 +523,7 @@ mod tests {
         let block = ["########"; 15];
         crate::digits::paint_rows(&mut f, w, at(2, 0).0 + 10, at(2, 0).1 + 8, &block);
         let price = |n: &str| match n { "Item 3" => Some(100.0), "Item 4" => Some(2.0), _ => Some(5.0) };
-        let scan = scan_frame(&f, w, h, &lib, &price);
+        let scan = scan_frame(&f, w, h, &lib, false, &price);
         let by = |r: usize, c: usize| scan.marks.iter().find(|m| (m.row, m.col) == (r, c)).unwrap();
         assert_eq!((by(0, 0).count, by(0, 0).qty, by(0, 0).value_ex), (Count::Value(15), 15, 1500.0));
         assert_eq!((by(1, 0).qty, by(1, 0).value_ex), (321, 642.0));
@@ -481,7 +557,7 @@ mod tests {
             lib.add(&format!("Item {s}"), &icon(s));
         }
         let f = frame(w, h, &stash, &[(2, 2, 999)]); // art not in the library
-        let scan = scan_frame(&f, w, h, &lib, &|_| Some(999.0));
+        let scan = scan_frame(&f, w, h, &lib, false, &|_| Some(999.0));
         assert!(scan.marks.is_empty(), "{:?}", scan.marks);
         assert_eq!(scan.panels[0].as_ref().unwrap().unpriced, 1); // seen, but not priced
     }

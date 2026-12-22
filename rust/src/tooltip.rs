@@ -105,7 +105,7 @@ fn analyze_at(ai: usize, lines: &[OcrLine], bgra: &[u8], w: i32, h: i32, data: &
             if !is_blue(lf) {
                 continue;
             }
-            match data.match_stat(&l.text) {
+            match data.match_stat(&smart::clean_mod(&l.text)) {
                 Some((def, nums, _)) => mods.push((def.id.clone(), nums)),
                 None => unmatched += 1,
             }
@@ -130,8 +130,16 @@ fn read_rare(chain: &[&OcrLine], header: &OcrLine, anchor: &OcrLine, base: &str,
     let at = chain.iter().position(|l| std::ptr::eq(*l, header)).unwrap_or(0);
     let mut g = GearText { base: base.into(), rarity: "Rare".into(), ilvl, name: if at > 0 { chain[0].text.clone() } else { String::new() }, ..Default::default() };
     let mut unread = 0;
+    // "EZOMYTE BODY ARMOUR: ITEM LEVEL 80"
+    if let Some(m) = ILVL.find(&anchor.text) {
+        let class = anchor.text[..m.start()].trim_end_matches([':', ' ']);
+        if smart::category(class).is_some() {
+            g.class = class.to_string();
+        }
+    }
     for l in chain[at + 1..].iter().filter(|l| !std::ptr::eq(**l, anchor)) {
-        let t = l.text.trim();
+        let t = smart::clean_mod(&l.text);
+        let t = t.as_str();
         if g.class.is_empty() && !t.contains(|c: char| c.is_ascii_digit() || c == ':') && t.split(' ').count() <= 3 && smart::category(t).is_some() {
             g.class = t.to_string();
         } else if t.eq_ignore_ascii_case("corrupted") {
@@ -294,7 +302,7 @@ mod tests {
         const BLUE: [u8; 3] = [136, 136, 255];
         const YELLOW: [u8; 3] = [255, 255, 119];
         let spec: Vec<(OcrLine, [u8; 3])> = [("Gale Snare", YELLOW), ("Heavy Belt", YELLOW), ("Belt", GREY), ("QUALITY: +12%", GREY), ("Requires: Level 40", GREY), ("Item Level: 81", GREY),
-            ("Has 2 Charm Slots", BLUE), ("+60 to maximum Life", BLUE), ("+31% to Fire Resistance", BLUE), ("+7 to Something Unreadable Here", BLUE)]
+            ("Has 2 Charm Slots", BLUE), ("+60(50-69) to maximum Life", BLUE), ("+31% to Fire Resistance", BLUE), ("+7 to Something Unreadable Here", BLUE)]
             .iter().enumerate().map(|(i, (t, c))| { let wd = 20 + t.len() as i32 * 9; (OcrLine::new(t, 500 - wd / 2, 100 + 30 * i as i32, wd, 22), *c) }).collect();
         let (img, w, h) = frame(&spec);
         let lines: Vec<OcrLine> = spec.into_iter().map(|s| s.0).collect();

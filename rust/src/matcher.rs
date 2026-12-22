@@ -13,6 +13,7 @@ static GOLD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^\s*(\d[\dOoIlSsBAZz,.\s]{0,9})\s*g[o0]ld\W*$").unwrap());
 static STACK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)stack\s*size\s*[:;.]?\s*([\d,.]+)\s*/\s*([\d,.]+)").unwrap());
+static STACK_NO_SLASH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)stack\s*size\s*[:;.]?\s*(\d{4,})\s*$").unwrap());
 static PROPERTY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)[:：]|\b(requires|item level|level \d|right click|can be|socket|place into|stack size|quality|limited to|charges|reload|attacks? per)\b",
@@ -138,26 +139,15 @@ impl ItemMatcher {
     /// Match all lines and classify each as a ground label or a hover tooltip.
     /// Tooltips are priced but never counted as drops.
     pub fn detect(&self, lines: &[OcrLine]) -> Vec<Detection> {
-        // two-digit sizes often arrive in two pieces: "STACK SIZE:" and, right next to it, "14/300"
-        let whole = |l: &OcrLine| match lines.iter().find(|r| {
-            let gap = r.x - (l.x + l.w);
-            (0..=l.h * 2).contains(&gap) && (r.cy() - l.cy()).abs() < 0.6 * l.h as f32
-        }) {
-            Some(r) if l.text.to_lowercase().trim_end_matches([':', ';', '.', ' ']).ends_with("stack size") => format!("{} {}", l.text, r.text),
-            _ => l.text.clone(),
-        };
         let stacks: Vec<(&OcrLine, u32)> = lines
             .iter()
             .filter_map(|l| {
-                STACK.captures(&whole(l)).and_then(|s| {
-                    let d: String = s[1].chars().filter(|c| c.is_ascii_digit()).collect();
-                    d.parse().ok().map(|n| (l, n))
-                })
+                stack_size(&l.text).map(|n| (l, n))
             })
             .collect();
         let mut out = Vec::new();
         for (i, ln) in lines.iter().enumerate() {
-            if STACK.is_match(&ln.text) {
+            if stack_size(&ln.text).is_some() {
                 continue;
             }
             let Some((name, mut qty, score)) = self.match_text(&ln.text) else { continue };
@@ -178,6 +168,38 @@ impl ItemMatcher {
         }
         out
     }
+}
+
+/// "STACK SIZE: 14/300" -> 14. The slash is sometimes read as a 1 ("2/20" -> "2120"); the game always prints
+/// the maximum, so a number without a slash is taken apart at a "1" followed by a usual maximum.
+fn stack_size(text: &str) -> Option<u32> {
+    if let Some(s) = STACK.captures(text) {
+        return s[1].chars().filter(|c| c.is_ascii_digit()).collect::<String>().parse().ok();
+    }
+    let s = STACK_NO_SLASH.captures(text)?;
+    ["10", "20", "30", "40", "50", "100", "300", "500", "1000", "5000"].iter()
+        .find_map(|max| s[1].strip_suffix(max)?.strip_suffix('1')?.parse().ok().filter(|&n| n > 0))
+}
+
+/// Values often arrive apart from their label: "STACK SIZE:" and, right next to it, "14/300". Put them together.
+pub fn join_split(mut lines: Vec<OcrLine>) -> Vec<OcrLine> {
+    let mut i = 0;
+    while i < lines.len() {
+        let l = &lines[i];
+        let next = l.text.trim_end().ends_with(':').then(|| lines.iter().position(|r| {
+            let gap = r.x - (l.x + l.w);
+            (0..=l.h * 2).contains(&gap) && (r.cy() - l.cy()).abs() < 0.6 * l.h as f32 && r.text.starts_with(|c: char| c.is_ascii_digit() || c == '+')
+        })).flatten();
+        if let Some(j) = next {
+            let (l, r) = (&lines[i], &lines[j]);
+            let (y, bottom) = (l.y.min(r.y), (l.y + l.h).max(r.y + r.h));
+            lines[i] = OcrLine::new(&format!("{} {}", l.text.trim_end(), r.text), l.x, y, r.x + r.w - l.x, bottom - y);
+            lines.remove(j);
+            i -= (j < i) as usize;
+        }
+        i += 1;
+    }
+    lines
 }
 
 /// An item tooltip centres its property lines right under the name. Chat,
@@ -276,7 +298,15 @@ mod tests {
     fn split_stack_size_is_joined() {
         // seen live: hovering 14 Breach Splinters priced one
         let lines = vec![OcrLine::new("EXALTED ORB", 1691, 885, 224, 22), OcrLine::new("STACK SIZE:", 1704, 937, 119, 18), OcrLine::new("14/300", 1834, 937, 65, 23)];
-        assert_eq!((m().detect(&lines)[0].kind, m().detect(&lines)[0].qty), (Kind::Hover, 14));
+        let d = m().detect(&join_split(lines));
+        assert_eq!((d[0].kind, d[0].qty), (Kind::Hover, 14));
+    }
+
+    #[test]
+    fn a_slash_read_as_one_is_undone() {
+        for (t, n) in [("STACK SIZE: 2120", Some(2)), ("STACK SIZE: 5120", Some(5)), ("STACK SIZE: 141300", Some(14)), ("STACK SIZE: 95/20", Some(95)), ("STACK SIZE: 1234", None), ("STACK SIZE:", None)] {
+            assert_eq!(stack_size(t), n, "{t}");
+        }
     }
 
     #[test]

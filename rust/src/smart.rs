@@ -105,7 +105,7 @@ pub fn parse_gear(text: &str) -> Option<GearText> {
 }
 
 /// "+139(120-139) to maximum Life (fractured)" -> "+139 to maximum Life"
-fn clean_mod(l: &str) -> String {
+pub fn clean_mod(l: &str) -> String {
     let mut out = String::new();
     let mut rest = l;
     while let Some(a) = rest.find('(') {

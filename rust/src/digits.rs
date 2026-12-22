@@ -8,8 +8,7 @@
 //!
 //! Anything that looks like a digit (white, outlined, the right size and place) but matches no known
 //! shape reads as [`Count::Unreadable`], never as a wrong number. The glyph table was harvested from
-//! real frames; **8** has not been seen yet, so a stack containing an 8 reads as unreadable until
-//! its shape is added (paste its `#`/`.` rows into `GLYPHS`).
+//! real frames.
 
 use std::sync::OnceLock;
 
@@ -42,7 +41,7 @@ impl Count {
 }
 
 // generated from real PoE2 stack digits at 1440p (white core of the outlined glyph)
-pub const GLYPHS: [(char, &[&str]); 9] = [
+pub const GLYPHS: [(char, &[&str]); 10] = [
     ('0', &[
         "...#####...",
         "..#######..",
@@ -171,6 +170,23 @@ pub const GLYPHS: [(char, &[&str]); 9] = [
         ".##.....",
         ".#......",
         "##......",
+    ]),
+    ('8', &[
+        "...####..",
+        "..######.",
+        ".##....##",
+        ".##....##",
+        ".##....#.",
+        ".###.....",
+        "..####...",
+        "...####..",
+        "..######.",
+        ".##...###",
+        ".#.....##",
+        "##.....##",
+        "##.....##",
+        ".##...##.",
+        "..#####..",
     ]),
     ('9', &[
         "...####...",
@@ -324,13 +340,13 @@ fn distance(c: &Comp, t: &Tpl, ox: i32, oy: i32) -> usize {
     d
 }
 
-/// The digit whose shape matches exactly (one stray pixel of tolerance), if any.
+/// The digit whose shape matches exactly (a few stray pixels of tolerance: any two digits differ by 16 or more), if any.
 fn classify(c: &Comp) -> Option<char> {
     templates().iter()
         .filter(|t| t.w == c.w && t.h == c.h)
         .map(|t| (distance(c, t, 0, 0), t.ch))
         .min()
-        .filter(|&(d, _)| d <= 1)
+        .filter(|&(d, _)| d <= 4)
         .map(|(_, ch)| ch)
 }
 
@@ -465,7 +481,7 @@ mod tests {
     #[test]
     fn glyph_shapes_are_pairwise_distinct() {
         let t = templates();
-        assert_eq!(t.len(), 9);
+        assert_eq!(t.len(), 10);
         for a in t {
             for b in t {
                 if a.ch >= b.ch {
@@ -500,10 +516,17 @@ mod tests {
     }
 
     #[test]
+    fn reads_an_eight() {
+        for n in [8, 28, 208, 1288] {
+            let (w, h) = (200, 100);
+            let mut f = vec![20u8; (w * h * 4) as usize];
+            paint_count(&mut f, w, 0, 0, n);
+            assert_eq!(read_count(&f, w, h, 0.0, 0.0, 70.0), Count::Value(n));
+        }
+    }
+
+    #[test]
     fn an_unknown_shape_is_unreadable_not_misread() {
-        // a stack of 8 is not in the glyph table: it must not come out as some other number
-        let (bgra, w, h, cells) = frame(1.0);
-        let _ = (bgra, w, h, cells);
         let c = Comp { x0: 6, y0: 4, w: 8, h: 15, bits: vec![true; 8 * 15], outlined: true };
         assert_eq!(classify(&c), None);
     }

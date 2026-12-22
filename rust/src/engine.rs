@@ -176,6 +176,7 @@ pub fn scanner_thread(sh: Arc<Shared>) {
     let mut hwnd: Option<isize> = None;
     let mut clip_seq = win::clipboard_seq();
     let mut scan_n = 0u64;
+    let mut market_seen: Option<Instant> = None;
     let mut recorder = crate::recorder::Recorder::from_args();
     let mut hover: Option<(String, Instant, bool)> = None; // tooltip key, since when, lookup requested
     let csv_path = app_dir().join("drops.csv");
@@ -286,6 +287,23 @@ pub fn scanner_thread(sh: Arc<Shared>) {
             save_snapshot(&frame, &fr);
         }
 
+        // --- currency exchange open: show and count nothing (held briefly, one misread frame must not flash prices)
+        if fr.market {
+            if market_seen.is_none() {
+                log::info!("currency exchange open: prices hidden");
+            }
+            market_seen = Some(Instant::now());
+        }
+        if market_seen.is_some_and(|t| t.elapsed() < Duration::from_millis(1200)) {
+            *sh.marks.lock() = Marks::default();
+            sh.follow.lock().clear();
+            hover = None;
+            sh.hud.lock().status = "currency exchange open: prices hidden".into();
+            std::thread::sleep(Duration::from_millis(cfg.scan_interval_ms).saturating_sub(t_start.elapsed()).max(Duration::from_millis(30)));
+            continue;
+        }
+        market_seen = None;
+
         let mut booked: Vec<String> = vec![];
         let mut dropped: Vec<String> = vec![];
         // --- stash / inventory value borders ---------------------------------------------------
@@ -293,11 +311,13 @@ pub fn scanner_thread(sh: Arc<Shared>) {
         if !cfg.stash_borders {
             *sh.marks.lock() = Marks::default();
         } else if scan_n % 2 == 0 {
-            let open = crate::stash::panels_open(&frame.data, frame.w, frame.h);
+            let stash_titled = fr.lines.iter().any(|l| l.x + l.w < frame.w / 3 && l.y < frame.h / 9 && l.text.to_uppercase().ends_with("TASH"));
+            let mut open = crate::stash::panels_open(&frame.data, frame.w, frame.h);
             let scan = match sh.icon_lib.read().clone() {
-                Some(lib) if open[0] || open[1] => crate::stash::scan_frame(&frame.data, frame.w, frame.h, &lib, &|n| sh.prices.exalted_value(n, 1)),
+                Some(lib) if open[0] || open[1] || stash_titled => crate::stash::scan_frame(&frame.data, frame.w, frame.h, &lib, stash_titled, &|n| sh.prices.exalted_value(n, 1)),
                 _ => crate::stash::FrameScan { marks: vec![], panels: [None, None] },
             };
+            open[0] |= scan.panels[0].is_some();
             // Remember what the open tab and the bags are worth. A tooltip or an item in the hand hides cells,
             // so only record when the cursor is not on an item (it would look like items disappearing).
             if scan.panels.iter().any(|p| p.is_some()) && !fr.dets.iter().any(|d| d.kind == Kind::Hover) {

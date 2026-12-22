@@ -43,7 +43,7 @@ Other commands:
 .\run.ps1 --stash-scan frame.png                   # recognise the stash/inventory items of a snapshot
 .\run.ps1 -Python                                  # the older Python build
 .\run.ps1 --record                                 # also save what it saw and decided to ~/.lootlens/recordings (game window only, newest 300)
-cd rust; cargo test --release                      # 93 tests
+cd rust; cargo test --release                      # 97 tests
 ```
 
 ## What it does
@@ -54,6 +54,9 @@ cd rust; cargo test --release                      # 93 tests
   the overlay interpolates between frames on the compositor's refresh. They can be switched off in the options
   ("floating prices on items on the ground") if you only want hover prices.
 - **Hover pricing:** one badge or card at a time, for the tooltip next to your cursor. Tooltips are never counted as drops. Stacks show `4× · 0.39 c each`.
+- **Quiet where prices are in the way.** Nothing is shown or counted while the Currency Exchange is open, nor on the panels of
+  essence monsters and strongboxes (their rewards and upgrade cost are not your items).
+- **Currency tab.** Its special layout is read by slot, so tiers (Greater/Perfect) are told apart.
 - **Thin-data warning.** poe.ninja prices come from trades, and over half of the PoE2 exchange items have under
   10 divine of traded volume, so their prices lag the real market (a soul core listed at 0.9 c while the in-game
   exchange offered 4 per chaos had 2.5 div of volume). Those badges get a `~` and a `thin data: N div traded` line.
