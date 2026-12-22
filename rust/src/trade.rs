@@ -307,21 +307,27 @@ impl Limiter {
     }
 }
 
-fn block_file(endpoint: &str) -> PathBuf {
-    cache_file(&format!("trade_block_{endpoint}.txt"))
+/// Our own ceiling for searches and fetches together. Besides its stated limits the site has an unstated one: twice a
+/// fast series got a 10-minute block without any limit headers (about 12 requests in 13 s, about 26 in 62 s). The
+/// block probably covers the player's own trade browsing too, so stay far below: 5 in 10 s, 12 in a minute.
+const PACE: &str = "6:10,13:60";
+
+fn block_file() -> PathBuf {
+    cache_file("trade_block.txt")
 }
 
-fn saved_block(endpoint: &str) -> f64 {
-    std::fs::read_to_string(block_file(endpoint)).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0.0)
+fn saved_block() -> f64 {
+    std::fs::read_to_string(block_file()).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0.0)
 }
 
 /// A lookup that would have to wait longer than this for the rate limit is refused instead.
-const MAX_WAIT_S: f64 = 8.0;
+const MAX_WAIT_S: f64 = 12.0;
 
 pub struct TradeClient {
     agent: ureq::Agent,
     search: Mutex<Limiter>,
     fetch: Mutex<Limiter>,
+    pace: Mutex<Limiter>, // both together, see PACE
     patient: bool, // batch evaluation: wait as long as it takes
 }
 
@@ -336,8 +342,9 @@ impl TradeClient {
         let ua = if contact.trim().is_empty() { "LootLens/0.3 (PoE2 price overlay)".to_string() } else { format!("LootLens/0.3 (PoE2 price overlay; {})", contact.trim()) };
         Self {
             agent: ureq::AgentBuilder::new().user_agent(&ua).timeout(Duration::from_secs(20)).build(),
-            search: Mutex::new(Limiter { blocked_until: saved_block("search"), ..Limiter::new("5:10:60,15:60:300,30:300:1800") }),
-            fetch: Mutex::new(Limiter { blocked_until: saved_block("fetch"), ..Limiter::new("12:4:10,16:12:300,50:300:300") }),
+            search: Mutex::new(Limiter::new("5:10:60,15:60:300,30:300:1800")),
+            fetch: Mutex::new(Limiter::new("12:4:10,16:12:300,50:300:300")),
+            pace: Mutex::new(Limiter { blocked_until: saved_block(), ..Limiter::new(PACE) }),
             patient: false,
         }
     }
@@ -352,8 +359,8 @@ impl TradeClient {
     }
 
     fn call(&self, lim: &Mutex<Limiter>, req: ureq::Request, body: Option<&Value>) -> Result<Value> {
-        let mut lim = lim.lock();
-        let wait = lim.wait(unix_now());
+        let (mut lim, mut pace) = (lim.lock(), self.pace.lock());
+        let wait = lim.wait(unix_now()).max(pace.wait(unix_now()));
         if wait > MAX_WAIT_S && !self.patient {
             bail!("trade site limit reached: next lookup in {wait:.0} s");
         }
@@ -361,6 +368,7 @@ impl TradeClient {
             std::thread::sleep(Duration::from_secs_f64(wait));
         }
         lim.record(unix_now());
+        pace.record(unix_now());
         let r = match body {
             Some(b) => req.set("Content-Type", "application/json").send_json(b.clone()),
             None => req.call(),
@@ -372,12 +380,12 @@ impl TradeClient {
             }
             Err(ureq::Error::Status(429, resp)) => {
                 let wait = resp.header("Retry-After").and_then(|v| v.parse::<f64>().ok()).unwrap_or(60.0);
-                lim.blocked_until = unix_now() + wait;
+                pace.blocked_until = unix_now() + wait;
                 // a restart must not run into the same block
-                let _ = std::fs::write(block_file(if body.is_some() { "search" } else { "fetch" }), format!("{}", lim.blocked_until));
+                let _ = std::fs::write(block_file(), format!("{}", pace.blocked_until));
                 let h = |n: &str| resp.header(n).unwrap_or("-").to_string();
                 log::warn!("trade site 429 ({}): rules {} state {} retry after {wait}; sent by us {:?}", h("X-Rate-Limit-Policy"), h("X-Rate-Limit-Ip"), h("X-Rate-Limit-Ip-State"),
-                    lim.sent.iter().map(|t| (unix_now() - t).round()).collect::<Vec<_>>());
+                    pace.sent.iter().map(|t| (unix_now() - t).round()).collect::<Vec<_>>());
                 bail!("trade site limit reached: next lookup in {wait:.0} s")
             }
             Err(ureq::Error::Status(c, resp)) => bail!("trade site answered HTTP {c}: {}", resp.into_string().unwrap_or_default().chars().take(160).collect::<String>()),
@@ -435,9 +443,8 @@ impl TradeClient {
         let mut best: Option<(Found, usize)> = None;
         let mut closest: Option<Found> = None; // the few that match on everything
         let mut need = loose;
-        for step in 0..4 {
-            let slack = if step == 0 { 0.9 } else { 0.8 };
-            let mut found = self.find(league, &smart::body(cat, g.corrupted, &keys, need, slack))?;
+        for _ in 0..3 {
+            let mut found = self.find(league, &smart::body(cat, g.corrupted, &keys, need, 0.85))?;
             if found.ids.iter().any(|i| i == skip) {
                 found.ids.retain(|i| i != skip);
                 found.total -= 1;
@@ -449,13 +456,11 @@ impl TradeClient {
                 }
                 best = Some((found, need));
             }
-            if total >= ENOUGH || (step > 0 && fixed + need <= 1) || (step > 0 && need == 0) {
+            if total >= ENOUGH || need == 0 || fixed + need <= 1 {
                 break;
             }
-            // first ease the minimums, then give up one stat at a time (two when nothing at all matched)
-            if step > 0 {
-                need = need.saturating_sub(if total == 0 && need > 3 { 2 } else { 1 });
-            }
+            // give up one stat at a time (two when nothing at all matched)
+            need = need.saturating_sub(if total == 0 && need > 3 { 2 } else { 1 });
         }
         let labels = keys.iter().map(|k| k.label.clone()).collect();
         let Some((found, need)) = best else {

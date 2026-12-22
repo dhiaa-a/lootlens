@@ -42,7 +42,7 @@ Other commands:
 .\run.ps1 --render-samples samples.png             # draw every badge/card variant to a PNG
 .\run.ps1 --stash-scan frame.png                   # recognise the stash/inventory items of a snapshot
 .\run.ps1 -Python                                  # the older Python build
-cd rust; cargo test --release                      # 90 tests
+cd rust; cargo test --release                      # 91 tests
 ```
 
 ## What it does
@@ -67,8 +67,8 @@ cd rust; cargo test --release                      # 90 tests
   value of every tab you opened (`~/.lootlens/wealth.json`). Stack sizes are only read at 1440p, and **a stack containing the digit 8 is
   not read yet** (no snapshot has one): it counts as 1 and the total gets a `≥`.
 - **What you made.** The HUD shows what your inventory gained in the last 1 h and 2 h (**Earnings** tab: 24 h and the top items). It compares your
-  inventory each time you open it, so it knows what you *picked up*; moving things in and out of the stash does not count. It can only see
-  what is in the bag when you open it, and only items it recognises.
+  inventory between looks and counts what is new after you were on a map. In towns and hideouts nothing is counted, because taking currency out of
+  the stash looks the same as looting it; so **sales and crafting in the hideout are not included**. It only sees what is in the bag when you open it.
 - **Market loot filter** (**Filter** tab). Writes `LootLens.filter`: a copy of the filter you use now with price rules in front. Currency stacks
   are ranked by what the *stack* is worth, cheap ones are hidden below your minimum, and items with too little trading are left to
   your own filter, which is never changed. It follows the hourly prices; the game only loads the new version when you press reload in its options.
@@ -87,7 +87,7 @@ cd rust; cargo test --release                      # 90 tests
   armour is judged by its defences and weapons by their damage per second, filler modifiers are dropped. It then searches the whole item class for rares at
   least as good, and relaxes the search step by step until there is something to compare with. The card shows an estimate, the price that sells
   fast, how many stats the comparables share, and what it was judged by. "At least" means the comparables lack something your item has.
-  The site allows about 30 searches per 5 minutes and a rare takes 1-4, so that is roughly 10-15 rares per 5 minutes; LootLens never goes over the limit it is told.
+  The trade site limits how much you may ask: about 3 rares per minute and 10-15 per 5 minutes. LootLens paces itself and tells you when to wait.
 - **Read-only.** No memory reading, no injected input, no packet capture. Only screen pixels, `Client.txt`,
   and the clipboard after *you* press Ctrl+C. The overlay is excluded from screen capture, so OCR never reads its
   own badges (this also hides it from OBS; `--no-exclude` shows it).

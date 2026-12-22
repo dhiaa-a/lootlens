@@ -216,6 +216,9 @@ pub fn scanner_thread(sh: Arc<Shared>) {
                     zones.enter(z, unix_now());
                 }
             }
+            if cl.zone.is_some() {
+                sh.earnings.lock().zone(cl.safe);
+            }
             sh.hud.lock().zone = cl.zone.clone();
         }
         if sh.reset_req.swap(false, Ordering::AcqRel) {
@@ -306,7 +309,8 @@ pub fn scanner_thread(sh: Arc<Shared>) {
                     }
                     if let Some(sum) = &scan.panels[1] {
                         wealth.observe_inventory(sum, now);
-                        for g in sh.earnings.lock().observe(&of(1), scan.panels[0].is_some(), now) {
+                        let mut earnings = sh.earnings.lock();
+                        for g in earnings.observe(&of(1), scan.panels[0].is_some(), now) {
                             log::info!("bags: {:+} {} = {:+.1} ex", g.qty, g.name, g.ex);
                         }
                     }
