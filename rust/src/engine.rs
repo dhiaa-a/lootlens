@@ -447,7 +447,7 @@ fn tooltip_item(
         if !cached {
             sh.lookups.lock().insert(key.clone(), LookupEntry { card: LookupCard { title: title.clone(), state: LookupState::Pending, ..Default::default() }, at: Instant::now() });
             log::info!("lookup requested: {key}");
-            let _ = sh.lookup_tx.send(LookupReq { key: key.clone(), title: title.clone(), query });
+            let _ = sh.lookup_tx.send(LookupReq { key: key.clone(), title: title.clone(), query: crate::trade::Lookup::Listings(query) });
         }
     }
     let mut card = sh.lookups.lock().get(&key).map(|e| e.card.clone())?;

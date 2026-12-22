@@ -517,7 +517,7 @@ pub fn render_samples(sh: &Shared, out: &std::path::Path) {
         p.cv.text(p.fonts, x as f32 + 20.0, y as f32, "Heavy Belt", 20.0, true, Color::rgb(200, 200, 200));
         p.lookup_card(&it, (x, y), &pay);
     };
-    let base = LookupCard { title: "Heavy Belt · ilvl 81".into(), state: LookupState::Ready, low_ex: 1.0, avg_ex: 1.0, high_ex: 1.0, total: 3377, sampled: 10,
+    let base = LookupCard { title: "Heavy Belt · ilvl 81".into(), smart: None, state: LookupState::Ready, low_ex: 1.0, avg_ex: 1.0, high_ex: 1.0, total: 3377, sampled: 10,
                             caution: vec!["crowded (3377 listings): asking prices race to the bottom".into()], extra_l: 90.0, extra_r: 90.0 };
     card(10, 60.0, 290.0, base.clone());
     card(11, 400.0, 290.0, LookupCard { title: "Heavy Belt · ilvl 82 · magic, 2 mods".into(), low_ex: 12.0, avg_ex: 61.5, high_ex: 240.0, total: 38, sampled: 10,

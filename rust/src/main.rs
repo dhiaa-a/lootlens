@@ -26,6 +26,7 @@ mod overlay;
 mod pipeline;
 mod prices;
 mod shared;
+mod smart;
 mod smooth;
 mod stash;
 mod style;
@@ -166,6 +167,41 @@ fn lookup_cli(args: &[String], cfg: &Config) -> Result<()> {
     Ok(())
 }
 
+/// `--price-item FILE`: estimate the item whose Ctrl+C text is in FILE.
+/// `--smart-eval CLASS[,CLASS]`: take real listings at several price levels, hide each one from the search,
+/// and compare the estimate with what its seller asks.
+fn smart_cli(cfg: &Config, file: Option<&str>, classes: Option<&str>) -> Result<()> {
+    let prices = PriceBook::new(util::app_dir().join("cache"), &cfg.league);
+    prices.refresh(cfg.price_refresh_minutes as f64 * 60.0, false);
+    let client = trade::TradeClient::new(&cfg.lookup_contact).patient();
+    let data = trade::load_trade_data(client.agent())?;
+    let (rates, league) = (prices.rates(), prices.league());
+    let to_ex = |a: f64, c: &str| prices.currency_divine(c).map(|d| a * d * rates.exalted);
+    let f = |ex: f64| prices.format_ex(ex, "exalted");
+    if let Some(p) = file {
+        let g = smart::parse_gear(&std::fs::read_to_string(p)?).ok_or_else(|| anyhow::anyhow!("not a piece of gear"))?;
+        println!("{:#?}", client.smart(&league, &g, &data, g.name.clone(), "", &to_ex)?);
+    }
+    for class in classes.into_iter().flat_map(|c| c.split(',')) {
+        let cat = smart::category(class).ok_or_else(|| anyhow::anyhow!("unknown item class {class}"))?;
+        for (amount, cur) in [(5.0, "exalted"), (1.0, "divine"), (10.0, "divine")] {
+            let mut seed = smart::body(cat, false, &[], 0, 1.0);
+            seed["query"]["filters"]["trade_filters"] = serde_json::json!({"filters": {"price": {"option": cur, "min": amount}}});
+            let rows = client.raw(&league, &seed)?;
+            for r in rows.iter().step_by(4).take(2) {
+                let g = smart::gear_from_listing(class, &r["item"]);
+                let p = &r["listing"]["price"];
+                let Some(asked) = to_ex(p["amount"].as_f64().unwrap_or(0.0), p["currency"].as_str().unwrap_or("")) else { continue };
+                let c = client.smart(&league, &g, &data, g.base.clone(), r["id"].as_str().unwrap_or(""), &to_ex)?;
+                let (conf, of) = c.smart.as_ref().map_or((String::new(), String::new()), |s| (format!("{:?}", s.confidence), format!("{}/{}", s.matched, s.of)));
+                println!("EVAL {class}|{}|asked {}|estimate {}|{:.2}|low {} high {}|{of} {conf}|{} listed|{:?}|{:?}|mods {:?}", g.base, f(asked), f(c.avg_ex), c.avg_ex / asked,
+                    f(c.low_ex), f(c.high_ex), c.total, c.state, c.smart.map(|s| s.keys).unwrap_or_default(), g.mods);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     util::init_logging();
     win::set_dpi_aware();
@@ -179,6 +215,9 @@ fn main() -> Result<()> {
     }
     if let Some(i) = args.iter().position(|a| a == "--stash-scan") {
         return stash_scan_cli(args.get(i + 1).map(String::as_str).unwrap_or("frame.png"), &cfg);
+    }
+    if flag("--price-item") || flag("--smart-eval") {
+        return smart_cli(&cfg, value("--price-item").as_deref(), value("--smart-eval").as_deref());
     }
     if let Some(i) = args.iter().position(|a| a == "--filter-preview") {
         // build the price filter into any file, without touching the game's folder

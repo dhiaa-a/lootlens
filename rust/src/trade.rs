@@ -8,8 +8,8 @@
 //!
 //! GGG's rules (<https://www.pathofexile.com/developer/docs>): identify the app
 //! in the User-Agent, respect `X-Rate-Limit-*`/`Retry-After`, no hammering. We
-//! throttle to one request per 1.4 s (the search limit is 5 per 10 s), cache
-//! results for 10 minutes and only look up after the cursor has rested on an
+//! read the limits from every answer and stay inside all of them (the strict one is
+//! 30 searches per 5 minutes, then a 30-minute ban), cache results for 10 minutes and only look up after the cursor has rested on an
 //! item for a moment.
 
 use anyhow::{Result, anyhow, bail};
@@ -23,7 +23,8 @@ use std::time::{Duration, Instant};
 
 use crate::matcher::{normalize, ratio100};
 use crate::shared::Shared;
-use crate::util::app_dir;
+use crate::smart::{self, Confidence, Estimate, GearText, Target};
+use crate::util::{app_dir, unix_now};
 
 pub const LOOKUP_ID: u64 = u64::MAX - 7; // follower id of the tooltip anchor
 const API: &str = "https://www.pathofexile.com/api/trade2";
@@ -51,6 +52,7 @@ pub struct LookupCard {
     pub caution: Vec<String>,
     pub extra_l: f32, // tooltip panel extent beyond the tracked header box (px), so the card sits outside it
     pub extra_r: f32,
+    pub smart: Option<Estimate>, // rare items: estimated from comparable listings (avg = the estimate)
 }
 
 // ------------------------------------------------------------- static data
@@ -204,7 +206,7 @@ impl LookupQuery {
     }
 
     pub fn body(&self) -> Value {
-        let mut query = json!({"status": {"option": "online"}, "type": self.base});
+        let mut query = json!({"status": {"option": "available"}, "type": self.base});
         if !self.stats.is_empty() {
             let filters: Vec<Value> = self.stats.iter().map(|(id, min)| match min {
                 Some(m) => json!({"id": id, "value": {"min": m}}),
@@ -251,86 +253,232 @@ pub fn summarize(prices_ex: &[f64], total: u32, title: String) -> LookupCard {
 }
 
 // ------------------------------------------------------------------- client
+/// Keeps one endpoint inside the server's request limits, with one request to spare in each window.
+struct Limiter {
+    rules: Vec<(usize, f64)>, // at most n requests per period (seconds)
+    sent: Vec<f64>,
+    blocked_until: f64,
+}
+
+/// "5:10:60,30:300:1800" -> [(5, 10), (30, 300)]
+fn parse_rules(h: &str) -> Vec<(usize, f64)> {
+    h.split(',').filter_map(|r| {
+        let mut p = r.split(':');
+        Some((p.next()?.trim().parse().ok()?, p.next()?.trim().parse().ok()?))
+    }).collect()
+}
+
+impl Limiter {
+    fn new(rules: &str) -> Self {
+        Self { rules: parse_rules(rules), sent: vec![], blocked_until: 0.0 }
+    }
+
+    /// Seconds until another request is allowed.
+    fn wait(&self, now: f64) -> f64 {
+        let mut w = (self.blocked_until - now).max(0.0);
+        for &(max, period) in &self.rules {
+            let cap = max.saturating_sub(1).max(1);
+            let recent: Vec<f64> = self.sent.iter().copied().filter(|t| now - t < period).collect();
+            if recent.len() >= cap {
+                w = w.max(recent[recent.len() - cap] + period - now);
+            }
+        }
+        w
+    }
+
+    fn record(&mut self, now: f64) {
+        self.sent.push(now);
+        let longest = self.rules.iter().map(|r| r.1).fold(60.0, f64::max);
+        self.sent.retain(|t| now - t < longest);
+    }
+
+    /// Adopt the limits the server states, and requests it counted that we do not know of (an earlier run).
+    fn learn(&mut self, rules: Option<&str>, state: Option<&str>, now: f64) {
+        if let Some(r) = rules.map(parse_rules).filter(|r| !r.is_empty()) {
+            self.rules = r;
+        }
+        for (count, period) in state.map(parse_rules).unwrap_or_default() {
+            let known = self.sent.iter().filter(|t| now - **t < period).count();
+            for _ in known..count {
+                self.sent.push(now - 0.5 * period); // unknown age: assume the middle of the window
+            }
+            self.sent.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        }
+    }
+}
+
+/// A lookup that would have to wait longer than this for the rate limit is refused instead.
+const MAX_WAIT_S: f64 = 8.0;
+
 pub struct TradeClient {
     agent: ureq::Agent,
-    last: Mutex<Option<Instant>>,
+    search: Mutex<Limiter>,
+    fetch: Mutex<Limiter>,
+    patient: bool, // batch evaluation: wait as long as it takes
+}
+
+struct Found {
+    id: String,
+    ids: Vec<String>,
+    total: u32,
 }
 
 impl TradeClient {
     pub fn new(contact: &str) -> Self {
         let ua = if contact.trim().is_empty() { "LootLens/0.3 (PoE2 price overlay)".to_string() } else { format!("LootLens/0.3 (PoE2 price overlay; {})", contact.trim()) };
-        Self { agent: ureq::AgentBuilder::new().user_agent(&ua).timeout(Duration::from_secs(20)).build(), last: Mutex::new(None) }
+        Self {
+            agent: ureq::AgentBuilder::new().user_agent(&ua).timeout(Duration::from_secs(20)).build(),
+            search: Mutex::new(Limiter::new("5:10:60,15:60:300,30:300:1800")),
+            fetch: Mutex::new(Limiter::new("12:4:10,16:12:300,50:300:300")),
+            patient: false,
+        }
+    }
+
+    pub fn patient(mut self) -> Self {
+        self.patient = true;
+        self
     }
 
     pub fn agent(&self) -> &ureq::Agent {
         &self.agent
     }
 
-    fn throttle(&self) {
-        let mut last = self.last.lock();
-        if let Some(t) = *last {
-            let gap = Duration::from_millis(1400);
-            if t.elapsed() < gap {
-                std::thread::sleep(gap - t.elapsed());
-            }
+    fn call(&self, lim: &Mutex<Limiter>, req: ureq::Request, body: Option<&Value>) -> Result<Value> {
+        let mut lim = lim.lock();
+        let wait = lim.wait(unix_now());
+        if wait > MAX_WAIT_S && !self.patient {
+            bail!("trade site limit reached: next lookup in {wait:.0} s");
         }
-        *last = Some(Instant::now());
-    }
-
-    fn call(&self, req: ureq::Request, body: Option<&Value>) -> Result<Value> {
-        self.throttle();
+        if wait > 0.0 {
+            std::thread::sleep(Duration::from_secs_f64(wait));
+        }
+        lim.record(unix_now());
         let r = match body {
             Some(b) => req.set("Content-Type", "application/json").send_json(b.clone()),
             None => req.call(),
         };
         match r {
-            Ok(resp) => Ok(resp.into_json()?),
-            Err(ureq::Error::Status(429, resp)) => {
-                let wait = resp.header("Retry-After").and_then(|v| v.parse::<u64>().ok()).unwrap_or(10);
-                *self.last.lock() = Some(Instant::now() + Duration::from_secs(wait));
-                bail!("trade site rate limit: retry in {wait}s")
+            Ok(resp) => {
+                lim.learn(resp.header("X-Rate-Limit-Ip"), resp.header("X-Rate-Limit-Ip-State"), unix_now());
+                Ok(resp.into_json()?)
             }
-            Err(ureq::Error::Status(c, _)) => bail!("trade site answered HTTP {c}"),
+            Err(ureq::Error::Status(429, resp)) => {
+                let wait = resp.header("Retry-After").and_then(|v| v.parse::<f64>().ok()).unwrap_or(60.0);
+                lim.blocked_until = unix_now() + wait;
+                bail!("trade site limit reached: next lookup in {wait:.0} s")
+            }
+            Err(ureq::Error::Status(c, resp)) => bail!("trade site answered HTTP {c}: {}", resp.into_string().unwrap_or_default().chars().take(160).collect::<String>()),
             Err(e) => Err(anyhow!("trade site unreachable: {e}")),
         }
     }
 
+    fn find(&self, league: &str, body: &Value) -> Result<Found> {
+        let enc: String = league.bytes().map(|b| if b.is_ascii_alphanumeric() || b == b'-' { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+        let v = self.call(&self.search, self.agent.post(&format!("{API}/search/poe2/{enc}")), Some(body))?;
+        let ids: Vec<String> = v["result"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).take(10).map(str::to_string).collect();
+        Ok(Found { id: v["id"].as_str().unwrap_or("").to_string(), total: if ids.is_empty() { 0 } else { v["total"].as_u64().unwrap_or(0) as u32 }, ids })
+    }
+
+    /// The cheapest ten listings of a search, as the site returns them.
+    fn listings(&self, f: &Found) -> Result<Vec<Value>> {
+        if f.ids.is_empty() {
+            return Ok(vec![]);
+        }
+        let v = self.call(&self.fetch, self.agent.get(&format!("{API}/fetch/{}", f.ids.join(","))).query("query", &f.id).query("realm", "poe2"), None)?;
+        Ok(v["result"].as_array().cloned().unwrap_or_default())
+    }
+
+    /// Search and fetch in one go (raw listings, for the evaluation command).
+    pub fn raw(&self, league: &str, body: &Value) -> Result<Vec<Value>> {
+        self.listings(&self.find(league, body)?)
+    }
+
     /// Run the search + fetch the cheapest 10 listings. `to_ex` converts (amount, currency tag) to exalted orbs.
     pub fn lookup(&self, league: &str, q: &LookupQuery, title: String, to_ex: &dyn Fn(f64, &str) -> Option<f64>) -> Result<LookupCard> {
-        let enc: String = league.bytes().map(|b| if b.is_ascii_alphanumeric() || b == b'-' { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
-        let search = self.call(self.agent.post(&format!("{API}/search/poe2/{enc}")), Some(&q.body()))?;
-        let total = search["total"].as_u64().unwrap_or(0) as u32;
-        let ids: Vec<&str> = search["result"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).take(10).collect();
-        if ids.is_empty() {
-            return Ok(summarize(&[], 0, title));
-        }
-        let qid = search["id"].as_str().ok_or_else(|| anyhow!("search returned no id"))?;
-        let fetched = self.call(self.agent.get(&format!("{API}/fetch/{}", ids.join(","))).query("query", qid).query("realm", "poe2"), None)?;
-        let mut prices = Vec::new();
-        let mut skipped = 0;
-        for r in fetched["result"].as_array().into_iter().flatten() {
-            let p = &r["listing"]["price"];
-            match (p["amount"].as_f64(), p["currency"].as_str()) {
-                (Some(a), Some(c)) => match to_ex(a, c) {
-                    Some(ex) => prices.push(ex),
-                    None => skipped += 1,
-                },
-                _ => skipped += 1,
-            }
-        }
-        let mut card = summarize(&prices, total, title);
+        let found = self.find(league, &q.body())?;
+        let rows = self.listings(&found)?;
+        let prices: Vec<f64> = rows.iter().filter_map(|r| price_of(r, to_ex)).collect();
+        let skipped = rows.len() - prices.len();
+        let mut card = summarize(&prices, found.total, title);
         if skipped > 0 && card.state == LookupState::Ready {
             card.caution.push(format!("{skipped} listing(s) in currencies we can't convert were skipped"));
         }
         Ok(card)
     }
+
+    /// Estimate a rare item from comparable listings (see `smart.rs`). `skip` leaves out one listing (evaluation).
+    pub fn smart(&self, league: &str, g: &GearText, data: &TradeData, title: String, skip: &str, to_ex: &dyn Fn(f64, &str) -> Option<f64>) -> Result<LookupCard> {
+        let mut card = LookupCard { title, ..Default::default() };
+        let Some(cat) = smart::category(&g.class) else { bail!("can't price {} yet", g.class.to_lowercase()) };
+        let keys = smart::keys(g, data);
+        if keys.is_empty() {
+            card.state = LookupState::Failed("no modifiers worth searching for".into());
+            return Ok(card);
+        }
+        // what can be relaxed: ordinary stats ("at least k of n")
+        let loose = keys.iter().filter(|k| !k.must && matches!(k.target, Target::Stat(_))).count();
+        let fixed = keys.len() - loose;
+        const ENOUGH: u32 = 4;
+        let mut best: Option<(Found, usize)> = None;
+        let mut need = loose;
+        for step in 0..4 {
+            let slack = if step == 0 { 0.9 } else { 0.8 };
+            let mut found = self.find(league, &smart::body(cat, g.corrupted, &keys, need, slack))?;
+            if found.ids.iter().any(|i| i == skip) {
+                found.ids.retain(|i| i != skip);
+                found.total -= 1;
+            }
+            let total = found.total;
+            if total > 0 {
+                best = Some((found, need));
+            }
+            if total >= ENOUGH || (step > 0 && fixed + need <= 1) || (step > 0 && need == 0) {
+                break;
+            }
+            // first ease the minimums, then give up one stat at a time (two when nothing at all matched)
+            if step > 0 {
+                need = need.saturating_sub(if total == 0 && need > 3 { 2 } else { 1 });
+            }
+        }
+        let labels = keys.iter().map(|k| k.label.clone()).collect();
+        let Some((found, need)) = best else {
+            card.state = LookupState::NoListings;
+            card.caution.push("rare combination: nothing comparable is listed".into());
+            card.smart = Some(Estimate { confidence: Confidence::Low, matched: 0, of: keys.len(), keys: labels, sellers: 0 });
+            return Ok(card);
+        };
+        let rows: Vec<(f64, String)> = self.listings(&found)?.iter()
+            .filter_map(|r| Some((price_of(r, to_ex)?, r["listing"]["account"]["name"].as_str().unwrap_or("?").to_string()))).collect();
+        card.total = found.total;
+        card.sampled = rows.len() as u32;
+        let Some((ex, lo, hi, sellers)) = smart::estimate(&rows) else {
+            card.state = LookupState::Failed("comparable listings had no usable prices".into());
+            return Ok(card);
+        };
+        (card.low_ex, card.avg_ex, card.high_ex) = (lo, ex, hi);
+        card.state = LookupState::Ready;
+        let matched = fixed + need;
+        let confidence = smart::confidence(matched, keys.len(), found.total.min(sellers as u32 * 3), lo, hi);
+        card.smart = Some(Estimate { confidence, matched, of: keys.len(), keys: labels, sellers });
+        Ok(card)
+    }
+}
+
+fn price_of(r: &Value, to_ex: &dyn Fn(f64, &str) -> Option<f64>) -> Option<f64> {
+    let p = &r["listing"]["price"];
+    to_ex(p["amount"].as_f64()?, p["currency"].as_str()?)
 }
 
 // ------------------------------------------------------------------- threads
 pub struct LookupReq {
     pub key: String,
     pub title: String,
-    pub query: LookupQuery,
+    pub query: Lookup,
+}
+
+pub enum Lookup {
+    Listings(LookupQuery), // same base, normal / magic
+    Smart(Box<GearText>),  // rare: find what is comparable
 }
 
 pub struct LookupEntry {
@@ -341,30 +489,39 @@ pub struct LookupEntry {
 /// Loads the static trade data once, then serves lookup requests one by one.
 pub fn lookup_worker(sh: Arc<Shared>, rx: Receiver<LookupReq>) {
     let client = TradeClient::new(&sh.cfg.read().lookup_contact);
-    match load_trade_data(client.agent()) {
+    let data = match load_trade_data(client.agent()) {
         Ok(d) => {
             log::info!("trade data: {} base types", d.n_bases());
-            *sh.trade.write() = Some(Arc::new(d));
+            let d = Arc::new(d);
+            *sh.trade.write() = Some(d.clone());
+            d
         }
         Err(e) => {
             log::warn!("trade data unavailable ({e}); item lookup off");
             return;
         }
-    }
-    while let Ok(req) = rx.recv() {
+    };
+    while let Ok(mut req) = rx.recv() {
         if sh.stopping() {
             break;
         }
+        // the player has moved on: only the newest request is worth the request budget
+        while let Ok(newer) = rx.try_recv() {
+            sh.lookups.lock().remove(&req.key);
+            req = newer;
+        }
         let rates = sh.prices.rates();
         let to_ex = |amount: f64, cur: &str| sh.prices.currency_divine(cur).map(|d| amount * d * rates.exalted);
-        let card = match client.lookup(&sh.prices.league(), &req.query, req.title.clone(), &to_ex) {
-            Ok(c) => c,
-            Err(e) => {
-                log::warn!("lookup failed: {e}");
-                LookupCard { title: req.title.clone(), state: LookupState::Failed(e.to_string()), ..Default::default() }
-            }
+        let league = sh.prices.league();
+        let done = match &req.query {
+            Lookup::Listings(q) => client.lookup(&league, q, req.title.clone(), &to_ex),
+            Lookup::Smart(g) => client.smart(&league, g, &data, req.title.clone(), "", &to_ex),
         };
-        log::info!("lookup done: {:?} total {} avg {:.2} ex", card.state, card.total, card.avg_ex);
+        let card = done.unwrap_or_else(|e| {
+            log::warn!("lookup failed: {e}");
+            LookupCard { title: req.title.clone(), state: LookupState::Failed(e.to_string()), ..Default::default() }
+        });
+        log::info!("lookup done: {} {:?} total {} avg {:.2} ex {:?}", card.title, card.state, card.total, card.avg_ex, card.smart);
         sh.lookups.lock().insert(req.key, LookupEntry { card, at: Instant::now() });
     }
 }
@@ -452,5 +609,21 @@ mod tests {
         assert!(thin.caution.iter().any(|w| w.contains("thin market (2 listings)")));
         assert!(!thin.caution.iter().any(|w| w.contains("wide")));
         assert_eq!(summarize(&[], 0, "x".into()).state, LookupState::NoListings);
+    }
+
+    #[test]
+    fn requests_stay_inside_every_stated_limit() {
+        let mut l = Limiter::new("5:10:60,30:300:1800");
+        for i in 0..4 {
+            assert_eq!(l.wait(i as f64), 0.0);
+            l.record(i as f64);
+        }
+        assert!((l.wait(4.0) - 6.0).abs() < 1e-9); // the fifth waits for the first to leave the 10 s window
+        assert_eq!(l.wait(10.5), 0.0);
+        // the server counted 29 in five minutes (an earlier run of the app): hold back
+        l.learn(Some("5:10:60,30:300:1800"), Some("1:10:0,29:300:0"), 20.0);
+        assert!(l.wait(20.0) > 60.0);
+        l.blocked_until = 1000.0;
+        assert_eq!(l.wait(900.0), 100.0);
     }
 }
