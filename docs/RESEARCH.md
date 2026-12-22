@@ -219,3 +219,10 @@ check suggest screen reading at the least. Memory reading can't be ruled out, an
 ### Windows over the game (2026-12-22)
 - With the options window open, its Stash tab was read as loot (snapshot 164113: four items priced). While that window has the focus, any other window over the game was read too.
   Ordinary windows above the game are now blanked before anything is read, and the stash/inventory scan pauses while one covers a grid. Layered and click-through windows are left alone: they are overlays, often invisible and screen-sized.
+
+### Loot piles and repeated searches (2026-12-22, evening)
+- Snapshots 163127-163131 (end of a Trial of Chaos): at normal size Windows OCR lost the "20X" of "20X EXALTED ORB" ("OX", or nothing), so stacks were booked as 1. Doubtful item lines are now read again at 2x size with 60 px more on the left: about 3 ms each, at most 20 per frame, +8 ms per scan on average over 104 saved frames.
+- Neighbouring labels read as one line are split where both halves are item names; the space between them is no guide, because the label border is read as an "I".
+- Item names of 30 letters and more below a label looked like tooltip text, so whole piles were taken for tooltips and not booked. Lines that are item names no longer count.
+- A stack that turns out bigger after it was booked (read twice) adds the difference as a second line in drops.csv.
+- Ctrl+C on an item that was just priced reuses the answer; a search waits up to a minute for its turn instead of failing.

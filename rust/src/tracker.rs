@@ -30,6 +30,8 @@ pub struct Track {
     pub last_seen: f64,
     pub hits: u32,
     pub counted: bool,
+    pub counted_qty: u32,
+    bigger: (u32, u32), // a stack size above the counted one, and how often it was read
     pub hover_votes: i32, // recent frames that read this label as a tooltip (sticky classification)
     pub value_ex: Option<f64>,
     pub payload: Option<Payload>,
@@ -51,6 +53,7 @@ const COVERED_S: f64 = 30.0;
 #[derive(Default, Debug)]
 pub struct UpdateResult {
     pub confirmed: Vec<u64>,         // tracks that just reached the confirmation threshold
+    pub grown: Vec<(u64, u32)>,      // counted tracks whose stack turned out bigger, and by how much
     pub assigned: Vec<Option<u64>>,  // detection index -> track id (None if it was a duplicate reading)
 }
 
@@ -141,7 +144,7 @@ impl DropTracker {
         self.cam_x += sx;
         self.cam_y += sy;
         let mut unmatched: BTreeSet<usize> = (0..self.tracks.len()).collect();
-        let mut res = UpdateResult { confirmed: vec![], assigned: vec![None; dets.len()] };
+        let mut res = UpdateResult { confirmed: vec![], grown: vec![], assigned: vec![None; dets.len()] };
         let mut order: Vec<usize> = (0..dets.len()).collect();
         order.sort_by(|&a, &b| dets[b].score.partial_cmp(&dets[a].score).unwrap());
 
@@ -185,12 +188,14 @@ impl DropTracker {
             } else {
                 let mut t = Track {
                     id: self.next_id, name: d.name.clone(), qty: d.qty, kind: d.kind, x: d.line.x as f64, y: d.line.y as f64,
-                    w: d.line.w as f64, h: d.line.h as f64, first_seen: now, last_seen: now, hits: 1, counted: false,
+                    w: d.line.w as f64, h: d.line.h as f64, first_seen: now, last_seen: now, hits: 1, counted: false, counted_qty: 0, bigger: (0, 0),
                     hover_votes: if d.kind == Kind::Hover { 2 } else { 0 }, value_ex: None, payload: None, tpl: None,
                 };
                 self.next_id += 1;
-                if self.revive_ghost(&t) {
+                if let Some(n) = self.revive_ghost(&t) {
                     t.counted = true;
+                    t.counted_qty = n;
+                    t.qty = t.qty.max(n);
                     t.hits = self.confirm_hits;
                 }
                 self.tracks.push(t);
@@ -200,7 +205,15 @@ impl DropTracker {
             res.assigned[di] = Some(t.id);
             if !t.counted && t.kind == Kind::Ground && t.hits >= self.confirm_hits {
                 t.counted = true;
+                t.counted_qty = t.qty;
                 res.confirmed.push(t.id);
+            } else if t.counted && t.kind == Kind::Ground && d.kind == Kind::Ground && d.qty > t.counted_qty {
+                // its "20x" was missed when it was counted; believe it when read twice
+                t.bigger = if t.bigger.0 == d.qty { (d.qty, t.bigger.1 + 1) } else { (d.qty, 1) };
+                if t.bigger.1 >= 2 {
+                    res.grown.push((t.id, d.qty - t.counted_qty));
+                    t.counted_qty = d.qty;
+                }
             }
         }
         // Untouched tracks drift with the camera so they can be re-acquired.
@@ -216,7 +229,7 @@ impl DropTracker {
             } else if t.counted {
                 let (w, h) = (self.frame_h * 16.0 / 9.0, self.frame_h);
                 let left = t.cx() < 0.12 * w || t.cx() > 0.88 * w || t.cy() < 0.12 * h || t.cy() > 0.8 * h;
-                self.ghosts.push(Ghost { name: t.name.clone(), qty: t.qty, x: t.cx() - cam_x, y: t.cy() - cam_y, seen: t.last_seen, left });
+                self.ghosts.push(Ghost { name: t.name.clone(), qty: t.counted_qty, x: t.cx() - cam_x, y: t.cy() - cam_y, seen: t.last_seen, left });
             }
         }
         self.tracks = alive;
@@ -234,7 +247,7 @@ impl DropTracker {
     }
 
     /// A counted label that vanished (walked out of view) and came back.
-    fn revive_ghost(&mut self, t: &Track) -> bool {
+    fn revive_ghost(&mut self, t: &Track) -> Option<u32> {
         let (wx, wy) = (t.cx() - self.cam_x, t.cy() - self.cam_y);
         let mut best: Option<(usize, f64)> = None;
         for (i, g) in self.ghosts.iter().enumerate() {
@@ -249,10 +262,9 @@ impl DropTracker {
             }
         }
         if let Some((i, _)) = best {
-            self.ghosts.remove(i);
-            return true;
+            return Some(self.ghosts.remove(i).qty);
         }
-        false
+        None
     }
 
     pub fn track(&self, id: u64) -> Option<&Track> {
@@ -453,5 +465,14 @@ mod tests {
         s.add(DropEvent { name: "Exalted Orb".into(), qty: 2, value_ex: Some(2.0), at: 0.0 });
         assert_eq!((s.drops, s.gold), (2, 2481));
         assert!((s.total_ex - 302.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_stack_first_read_too_small_is_corrected_once() {
+        let mut tr = DropTracker::new(1440.0);
+        let mut see = |q: u32, t: f64| { let r = tr.update(&[det("Chaos Orb", 500, 500, q, Kind::Ground)], t); (r.confirmed.len(), r.grown.iter().map(|g| g.1).sum::<u32>()) };
+        assert_eq!((see(1, 0.0), see(1, 0.3)), ((0, 0), (1, 0)));
+        assert_eq!((see(20, 0.6), see(1, 0.9), see(20, 1.2)), ((0, 0), (0, 0), (0, 19)));
+        assert_eq!((see(20, 1.5), see(20, 1.8)), ((0, 0), (0, 0)));
     }
 }

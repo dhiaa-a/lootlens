@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 use crate::ocr::OcrLine;
 use crate::style::Style;
 
-static QTY_PREFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*(\d{1,4})\s*[xX×]\s*(.+)$").unwrap());
+static QTY_PREFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\W*(\d{1,4})\s*[xX×]\s*(.+)$").unwrap());
 static QTY_SUFFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(.+?)\s*[xX×]\s*(\d{1,4})\s*$").unwrap());
 static GOLD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^\s*(\d[\dOoIlSsBAZz,.\s]{0,9})\s*g[o0]ld\W*$").unwrap());
@@ -136,6 +136,58 @@ impl ItemMatcher {
         best.map(|(s, c)| (c.1.clone(), qty.max(1), s as f32))
     }
 
+    /// Lines worth a closer look: item names that can have a stack size but show none, and rows of several labels
+    /// that were read as one line.
+    pub fn doubtful(&self, l: &OcrLine) -> bool {
+        if l.text.chars().count() > 60 || stack_size(&l.text).is_some() {
+            return false;
+        }
+        match self.match_text(&l.text) {
+            Some((name, qty, _)) => qty <= 1 && name != "Gold" && !name.contains("(Level"),
+            None => l.gap as f32 >= crate::ocr::LABEL_GAP * l.h as f32 && l.text.chars().count() >= 8 && !is_property_line(&l.text),
+        }
+    }
+
+    /// A line that is no item, but two or more item names in a row, as separate lines. (The border between two labels
+    /// is often read as a letter, so the space between them does not show it.)
+    fn split_row(&self, l: OcrLine) -> Vec<OcrLine> {
+        let clear = |t: &str| self.match_text(t).is_some_and(|m| m.2 >= 90.0);
+        if self.match_text(&l.text).is_some() {
+            return vec![l];
+        }
+        let total = l.text.chars().count().max(1) as i32;
+        for (i, _) in l.text.match_indices(' ') {
+            let (a, b) = (&l.text[..i], &l.text[i + 1..]);
+            if !clear(a) {
+                continue;
+            }
+            // widths by share of the letters
+            let (n, m) = (a.chars().count() as i32, b.chars().count() as i32);
+            let rest = OcrLine::new(b, l.x + l.w * (n + 1) / total, l.y, l.w * m / total, l.h);
+            let rest = self.split_row(rest);
+            if rest.iter().all(|r| clear(&r.text)) {
+                let mut out = vec![OcrLine::new(a, l.x, l.y, l.w * n / total, l.h)];
+                out.extend(rest);
+                return out;
+            }
+        }
+        vec![l]
+    }
+
+    /// Use what a closer look at `l` found, where it is at least as good.
+    pub fn improve(&self, l: OcrLine, closer: Vec<OcrLine>) -> Vec<OcrLine> {
+        let was = self.match_text(&l.text);
+        let found: Vec<OcrLine> = closer.into_iter().flat_map(|c| self.split_row(c)).filter(|c| {
+            let inside = (c.x + c.w).min(l.x + l.w) - c.x.max(l.x);
+            inside * 2 > c.w.min(l.w) && match (self.match_text(&c.text), &was) {
+                (Some(m), Some(w)) => (m.0 == w.0 && m.1 >= w.1) || m.2 > w.2,
+                (Some(m), None) => m.2 >= 90.0,
+                _ => false,
+            }
+        }).collect();
+        if found.is_empty() { vec![l] } else { found }
+    }
+
     /// Match all lines and classify each as a ground label or a hover tooltip.
     /// Tooltips are priced but never counted as drops.
     pub fn detect(&self, lines: &[OcrLine]) -> Vec<Detection> {
@@ -161,7 +213,7 @@ impl ItemMatcher {
                     break;
                 }
             }
-            if kind == Kind::Ground && looks_like_tooltip(i, lines) {
+            if kind == Kind::Ground && looks_like_tooltip(i, lines, &|t| self.match_text(t).is_some()) {
                 kind = Kind::Hover;
             }
             out.push(Detection { name, qty, score, line: ln.clone(), kind, style: Style::Other });
@@ -204,7 +256,8 @@ pub fn join_split(mut lines: Vec<OcrLine>) -> Vec<OcrLine> {
 
 /// An item tooltip centres its property lines right under the name. Chat,
 /// quest text and neighbouring labels are not centred on it.
-pub fn looks_like_tooltip(idx: usize, lines: &[OcrLine]) -> bool {
+/// (`is_item`: in a pile of drops the lines below are other labels.)
+pub fn looks_like_tooltip(idx: usize, lines: &[OcrLine], is_item: &dyn Fn(&str) -> bool) -> bool {
     let name = &lines[idx];
     for (j, ln) in lines.iter().enumerate() {
         if j == idx {
@@ -213,7 +266,7 @@ pub fn looks_like_tooltip(idx: usize, lines: &[OcrLine]) -> bool {
         let dy = ln.cy() - name.cy();
         let tol = 0.18 * name.w.max(ln.w) as f32 + 14.0;
         if dy > 0.0 && dy <= (9.0 * name.h as f32).max(260.0) && (ln.cx() - name.cx()).abs() <= tol {
-            if PROPERTY.is_match(&ln.text) || ln.text.chars().count() >= 30 {
+            if PROPERTY.is_match(&ln.text) || (ln.text.chars().count() >= 30 && !is_item(&ln.text)) {
                 return true;
             }
         }
@@ -335,5 +388,25 @@ mod tests {
     #[test]
     fn normalize_works() {
         assert_eq!(normalize("  Kopec’s   Orb-of Sacrifice! "), "kopec's orb of sacrifice");
+    }
+
+    #[test]
+    fn long_names_in_a_pile_do_not_make_a_tooltip() {
+        // the end of a Trial of Chaos: centred labels, some with names of 30 letters and more
+        let names: Vec<String> = ["Orb of Alchemy", "Jiquani's Soul Core of Malediction", "Chaos Orb", "Exalted Orb", "Soul Core of Ticaba"].iter().map(|s| s.to_string()).collect();
+        let m = ItemMatcher::new(&names, 86.0);
+        let pile = [OcrLine::new("4X ORB OF ALCHEMY", 1335, 265, 267, 25), OcrLine::new("JIQUANI'S SOUL CORE OF MALEDICTION", 1183, 407, 568, 33)];
+        assert!(m.detect(&pile).iter().all(|d| d.kind == Kind::Ground));
+        // a lost stack size and a merged row get a closer look; the better reading wins
+        let short = OcrLine::new("OX EXALTED ORB", 1371, 605, 211, 23);
+        assert!(m.doubtful(&short) && !m.doubtful(&pile[0]));
+        assert_eq!(m.improve(short.clone(), vec![OcrLine::new("20X EXALTED ORB]", 1355, 605, 230, 23)])[0].text, "20X EXALTED ORB]");
+        assert_eq!(m.improve(short.clone(), vec![OcrLine::new("nonsense", 1355, 605, 230, 23)]), vec![short]);
+        let row = OcrLine { gap: 53, ..OcrLine::new("CHAOS OR OUL CORE OF TICABA", 1420, 651, 471, 26) };
+        assert!(m.doubtful(&row));
+        // the border read as an I, right after the B
+        let got: Vec<_> = m.improve(row.clone(), vec![OcrLine::new("20X CHAOS ORBI SOUL CORE OF TICABA", 1364, 651, 526, 23)]).iter().map(|l| m.match_text(&l.text).unwrap().0).collect();
+        assert_eq!(got, ["Chaos Orb", "Soul Core of Ticaba"]);
+        assert_eq!(m.improve(row, vec![OcrLine::new("20X CHAOS ORB", 1364, 651, 209, 23), OcrLine::new("SOUL CORE OF TICABA", 1595, 651, 296, 23)]).len(), 2);
     }
 }

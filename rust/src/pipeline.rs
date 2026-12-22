@@ -38,9 +38,10 @@ impl Pipeline {
         let t0 = Instant::now();
         let band = 90.max(h / 8); // ~180 px at 1440p: a couple of label rows per band
         let lines = crate::matcher::join_split(self.ocr.recognize_bands(&gray, w, h, band, 24.max(band / 4)));
-        let ocr_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let m = 6;
         let market = market_open(&lines, w, h);
+        let lines = if market { lines } else { self.closer_look(lines, &gray, w, h, &hud) };
+        let ocr_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let panels = upgrade_panels(&lines);
         let dets = self
             .matcher
@@ -60,6 +61,25 @@ impl Pipeline {
             })
             .collect();
         FrameResult { dets, lines, ocr_ms, market }
+    }
+
+    /// At normal size "20X EXALTED ORB" is often read without its "20X", or as "OX". Enlarged it reads right, at
+    /// about 3 ms per label, so only the doubtful ones get that.
+    fn closer_look(&self, lines: Vec<OcrLine>, gray: &[u8], w: i32, h: i32, hud: &[[f32; 4]]) -> Vec<OcrLine> {
+        const MOST: usize = 20; // per frame
+        let pad = (60.0 * h as f32 / 1440.0) as i32;
+        let mut looks = 0;
+        let mut out = Vec::with_capacity(lines.len());
+        for l in lines {
+            if looks < MOST && !in_hud(&l, hud, w, h) && self.matcher.doubtful(&l) {
+                looks += 1;
+                let closer = self.ocr.read_closer(gray, w, h, &l, pad);
+                out.extend(self.matcher.improve(l, closer));
+            } else {
+                out.push(l);
+            }
+        }
+        crate::ocr::dedupe(out)
     }
 }
 

@@ -19,12 +19,14 @@ pub struct OcrLine {
     pub y: i32,
     pub w: i32,
     pub h: i32,
+    /// Widest space between two of its words, in pixels.
+    pub gap: i32,
 }
 
 impl OcrLine {
     #[allow(dead_code)] // used by the tests
     pub fn new(text: &str, x: i32, y: i32, w: i32, h: i32) -> Self {
-        Self { text: text.to_string(), x, y, w, h }
+        Self { text: text.to_string(), x, y, w, h, gap: 0 }
     }
     pub fn cx(&self) -> f32 {
         self.x as f32 + self.w as f32 / 2.0
@@ -72,11 +74,15 @@ impl WindowsOcr {
         for line in res.Lines()? {
             let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
             let mut any = false;
+            let mut gap = 0f32;
             for word in line.Words()? {
                 let r = word.BoundingRect()?;
                 if words {
-                    out.push(OcrLine { text: word.Text()?.to_string(), x: r.X as i32, y: r.Y as i32, w: r.Width as i32, h: r.Height as i32 });
+                    out.push(OcrLine { text: word.Text()?.to_string(), x: r.X as i32, y: r.Y as i32, w: r.Width as i32, h: r.Height as i32, gap: 0 });
                     continue;
+                }
+                if any {
+                    gap = gap.max(r.X - x1);
                 }
                 x0 = x0.min(r.X);
                 y0 = y0.min(r.Y);
@@ -91,10 +97,38 @@ impl WindowsOcr {
                     y: y0 as i32,
                     w: (x1 - x0) as i32,
                     h: (y1 - y0) as i32,
+                    gap: gap as i32,
                 });
             }
         }
         Ok((out, angle))
+    }
+
+    /// Read one line again, enlarged, with `pad` pixels more on the left (where a lost "20X" is). Words that stand
+    /// apart belong to different labels and come back as separate lines.
+    pub fn read_closer(&self, gray: &[u8], w: i32, h: i32, l: &OcrLine, pad: i32) -> Vec<OcrLine> {
+        const Z: i32 = 2;
+        let (x0, y0) = ((l.x - pad).max(0), (l.y - l.h / 3).max(0));
+        let (x1, y1) = ((l.x + l.w + pad / 4).min(w - 1), (l.y + l.h + l.h / 3).min(h - 1));
+        let (cw, ch) = ((x1 - x0) * Z, (y1 - y0) * Z);
+        if cw < 40 || ch < 20 || cw > self.max_dim {
+            return vec![];
+        }
+        let at = |x: i32, y: i32| gray[(y * w + x) as usize] as u32;
+        let mut crop = Vec::with_capacity((cw * ch) as usize);
+        for y in 0..ch {
+            for x in 0..cw {
+                let (px, py, fx, fy) = (x0 + x / Z, y0 + y / Z, (x % Z) as u32, (y % Z) as u32);
+                let z = Z as u32;
+                let row = |y: i32| at(px, y) * (z - fx) + at(px + 1, y) * fx;
+                crop.push(((row(py) * (z - fy) + row(py + 1) * fy) / (z * z)) as u8);
+            }
+        }
+        let Ok((mut words, _)) = self.recognize_gray(&crop, cw, ch, true) else { return vec![] };
+        for r in &mut words {
+            (r.x, r.y, r.w, r.h) = (x0 + r.x / Z, y0 + r.y / Z, r.w / Z, r.h / Z);
+        }
+        join_words(words, l.h)
     }
 
     /// OCR the image in overlapping horizontal bands and merge the lines.
@@ -143,6 +177,25 @@ impl WindowsOcr {
     }
 }
 
+/// Words of one row -> one line per label. Spaces inside a label are about 0.45 of the letter height, between
+/// neighbouring labels about 0.9.
+pub fn join_words(mut words: Vec<OcrLine>, h: i32) -> Vec<OcrLine> {
+    words.sort_by_key(|r| r.x);
+    let mut out: Vec<OcrLine> = Vec::new();
+    for r in words {
+        match out.last_mut() {
+            Some(l) if ((r.x - l.x - l.w) as f32) < LABEL_GAP * h as f32 => {
+                let (y, bottom) = (l.y.min(r.y), (l.y + l.h).max(r.y + r.h));
+                l.text = format!("{} {}", l.text, r.text);
+                (l.w, l.y, l.h) = (r.x + r.w - l.x, y, bottom - y);
+            }
+            _ => out.push(r),
+        }
+    }
+    out
+}
+pub const LABEL_GAP: f32 = 0.7;
+
 /// Drop lines read twice in overlapping bands (keep the longer reading).
 pub fn dedupe(mut lines: Vec<OcrLine>) -> Vec<OcrLine> {
     lines.sort_by_key(|l| std::cmp::Reverse(l.text.len()));
@@ -183,6 +236,15 @@ pub fn to_ocr_gray(bgra: &[u8], w: i32, h: i32, masks: &[[f32; 4]]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn neighbouring_labels_are_separate_lines() {
+        // word boxes of a real pile
+        let w = |t: &str, x: i32, end: i32| OcrLine::new(t, x, 651, end - x, 23);
+        let row = vec![w("SOUL", 1595, 1664), w("20X", 1364, 1402), w("CHAOS", 1412, 1502), w("ORB", 1513, 1565), w("CORE", 1675, 1744), w("OF", 1755, 1787), w("TICABA", 1797, 1891)];
+        let t: Vec<String> = join_words(row, 23).into_iter().map(|l| l.text).collect();
+        assert_eq!(t, ["20X CHAOS ORB", "SOUL CORE OF TICABA"]);
+    }
 
     #[test]
     fn band_dedupe_keeps_one_reading() {

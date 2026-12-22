@@ -338,7 +338,9 @@ fn saved_block() -> f64 {
 }
 
 /// A lookup that would have to wait longer than this for the rate limit is refused instead.
-const MAX_WAIT_S: f64 = 12.0;
+const MAX_WAIT_S: f64 = 30.0;
+/// How long a new request may wait for its turn. Meanwhile a newer one takes its place.
+const MAX_QUEUE_S: f64 = 60.0;
 
 pub struct TradeClient {
     agent: ureq::Agent,
@@ -373,6 +375,12 @@ impl TradeClient {
 
     pub fn agent(&self) -> &ureq::Agent {
         &self.agent
+    }
+
+    /// Seconds until a new search is allowed.
+    fn wait(&self) -> f64 {
+        let now = unix_now();
+        self.search.lock().wait(now).max(self.pace.lock().wait(now))
     }
 
     fn call(&self, lim: &Mutex<Limiter>, req: ureq::Request, body: Option<&Value>) -> Result<Value> {
@@ -560,6 +568,7 @@ pub enum Lookup {
 pub struct LookupEntry {
     pub card: LookupCard,
     pub at: Instant,
+    pub copied: bool, // from the item's exact text (Ctrl+C)
 }
 
 /// Loads the static trade data once, then serves lookup requests one by one.
@@ -582,9 +591,19 @@ pub fn lookup_worker(sh: Arc<Shared>, rx: Receiver<LookupReq>) {
             break;
         }
         // the player has moved on: only the newest request is worth the request budget
-        while let Ok(newer) = rx.try_recv() {
-            sh.lookups.lock().remove(&req.key);
-            req = newer;
+        let since = Instant::now();
+        loop {
+            while let Ok(newer) = rx.try_recv() {
+                if newer.key != req.key {
+                    sh.lookups.lock().remove(&req.key);
+                }
+                req = newer;
+            }
+            let wait = client.wait();
+            if wait <= 1.0 || wait > MAX_QUEUE_S || since.elapsed().as_secs_f64() > MAX_QUEUE_S || sh.stopping() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
         }
         let rates = sh.prices.rates();
         let to_ex = |amount: f64, cur: &str| sh.prices.currency_divine(cur).map(|d| amount * d * rates.exalted);
@@ -600,19 +619,23 @@ pub fn lookup_worker(sh: Arc<Shared>, rx: Receiver<LookupReq>) {
         });
         log::info!("lookup done: {} {:?} total {} avg {:.2} ex {:?}", card.title, card.state, card.total, card.avg_ex, card.smart);
         if req.copied {
-            let f = |ex: f64| sh.prices.format_ex(ex, &sh.cfg.read().display_unit);
-            let line = match (&card.state, &card.smart) {
-                (LookupState::Ready, Some(s)) => format!("{}: {} {}", card.title, if s.at_least { "at least" } else { "about" }, f(card.avg_ex)),
-                (LookupState::Failed(e), _) => format!("{}: {e}", card.title),
-                _ => format!("{}: nothing comparable is listed", card.title),
-            };
-            sh.hud.lock().clip = Some((line, unix_now()));
+            let unit = sh.cfg.read().display_unit.clone();
+            sh.hud.lock().clip = Some((clip_text(&card, &|ex| sh.prices.format_ex(ex, &unit)), unix_now()));
         }
         let mut cards = sh.lookups.lock();
         if let Lookup::Smart(g) = &req.query {
             cards.retain(|k, _| !g.same_as(k)); // an earlier reading of the same item
         }
-        cards.insert(req.key, LookupEntry { card, at: Instant::now() });
+        cards.insert(req.key, LookupEntry { card, at: Instant::now(), copied: req.copied });
+    }
+}
+
+/// The answer to a Ctrl+C, in one line.
+pub fn clip_text(card: &LookupCard, f: &dyn Fn(f64) -> String) -> String {
+    match (&card.state, &card.smart) {
+        (LookupState::Ready, Some(s)) => format!("{}: {} {}", card.title, if s.at_least { "at least" } else { "about" }, f(card.avg_ex)),
+        (LookupState::Failed(e), _) => format!("{}: {e}", card.title),
+        _ => format!("{}: nothing comparable is listed", card.title),
     }
 }
 

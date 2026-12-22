@@ -156,6 +156,12 @@ pub fn same(a: &str, b: &str) -> bool {
     x.len() == y.len() && off <= (x.len() >= 3) as usize
 }
 
+/// The same copy with exactly the same rolls read (the item level does not matter for the price).
+pub fn same_rolls(a: &str, b: &str) -> bool {
+    let f = |k: &str| k.split('|').enumerate().filter(|(i, _)| *i != 2).map(|p| p.1.to_string()).collect::<Vec<_>>();
+    a.starts_with("unique|") && !a.contains('?') && f(a) == f(b)
+}
+
 /// "Foxshade · corrupted · rolls 72%"
 pub fn title(g: &GearText) -> String {
     let s: Vec<f64> = g.rolls.iter().filter(|r| !r.unwanted()).filter_map(Roll::score).collect();
@@ -324,5 +330,12 @@ mod tests {
         assert!(same(&a, &k(&["+116 to evasion rating", "+27 to dexterity"], false, 82))); // one misread, one unread
         assert!(!same(&a, &k(&["+90 to evasion rating", "+22 to dexterity", "adds 10 to 18 cold damage"], false, 82)));
         assert!(!same(&a, &k(&["+110 to evasion rating", "+27 to dexterity", "adds 10 to 18 cold damage"], true, 82)));
+    }
+
+    #[test]
+    fn a_second_copy_reuses_the_answer_only_for_the_same_rolls() {
+        assert!(same_rolls("unique|Arced Blade|81|hiltless|-|107,8", "unique|Arced Blade|0|hiltless|-|107,8"));
+        assert!(!same_rolls("unique|Arced Blade|81|hiltless|-|107,8", "unique|Arced Blade|0|hiltless|-|107,9"));
+        assert!(!same_rolls("unique|Arced Blade|81|hiltless|-|107,?", "unique|Arced Blade|0|hiltless|-|107,?"));
     }
 }

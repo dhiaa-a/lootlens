@@ -249,8 +249,15 @@ pub fn scanner_thread(sh: Arc<Shared>) {
                 // the copied text is exact, so it replaces whatever was read from the tooltip
                 let (key, title) = (g.key(), g.title());
                 let mut cards = sh.lookups.lock();
+                // copied again: the answer is there already, or on its way
+                if let Some((_, e)) = cards.iter().find(|(k, e)| is_fresh(e) && (e.copied && **k == key || !g.corrupted && crate::uniques::same_rolls(&key, k))) {
+                    if e.card.state != LookupState::Pending {
+                        sh.hud.lock().clip = Some((crate::trade::clip_text(&e.card, &|ex| sh.prices.format_ex(ex, &cfg.display_unit)), unix_now()));
+                    }
+                    continue;
+                }
                 cards.retain(|k, _| !g.same_as(k));
-                cards.insert(key.clone(), LookupEntry { card: LookupCard { title: title.clone(), state: LookupState::Pending, ..Default::default() }, at: Instant::now() });
+                cards.insert(key.clone(), LookupEntry { card: LookupCard { title: title.clone(), state: LookupState::Pending, ..Default::default() }, at: Instant::now(), copied: true });
                 drop(cards);
                 sh.hud.lock().clip = Some((format!("{}: looking for comparable items...", g.name), unix_now()));
                 log::info!("smart price requested (Ctrl+C): {key}");
@@ -400,10 +407,14 @@ pub fn scanner_thread(sh: Arc<Shared>) {
             }
         }
         let safe = client_log.as_ref().is_some_and(|c| c.safe);
-        for id in res.confirmed.iter().filter(|_| !safe || sh.test_mode) {
-            let Some(t) = tracker.track(*id) else { continue };
+        let new = res.confirmed.iter().map(|id| (*id, None)).chain(res.grown.iter().map(|g| (g.0, Some(g.1))));
+        for (id, more) in new.filter(|_| !safe || sh.test_mode) {
+            let Some(t) = tracker.track(id) else { continue };
             let Some(p) = &t.payload else { continue };
-            let ev = DropEvent { name: p.label.clone(), qty: t.qty, value_ex: p.value_ex, at: now };
+            // the rest of a stack that was first read too small is booked as a second line
+            let qty = more.unwrap_or(t.qty);
+            let value_ex = p.value_ex.map(|v| v * qty as f64 / t.qty.max(1) as f64);
+            let ev = DropEvent { name: p.label.clone(), qty, value_ex, at: now };
             log::info!("drop: {}x {} = {:?} ex", ev.qty, ev.name, ev.value_ex);
             dropped.push(format!("{}x {} = {:?} ex", ev.qty, ev.name, ev.value_ex));
             if let Some(f) = csv.as_mut() {
@@ -573,7 +584,7 @@ fn tooltip_item(
         h.2 = true;
         let cached = sh.lookups.lock().get(&key).is_some_and(is_fresh);
         if !cached {
-            sh.lookups.lock().insert(key.clone(), LookupEntry { card: LookupCard { title: title.clone(), state: LookupState::Pending, ..Default::default() }, at: Instant::now() });
+            sh.lookups.lock().insert(key.clone(), LookupEntry { card: LookupCard { title: title.clone(), state: LookupState::Pending, ..Default::default() }, at: Instant::now(), copied: false });
             log::info!("lookup requested: {key}");
             let _ = sh.lookup_tx.send(LookupReq { key: key.clone(), title: title.clone(), query, copied: false });
         }
