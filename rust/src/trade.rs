@@ -560,7 +560,11 @@ pub fn lookup_worker(sh: Arc<Shared>, rx: Receiver<LookupReq>) {
             };
             sh.hud.lock().clip = Some((line, unix_now()));
         }
-        sh.lookups.lock().insert(req.key, LookupEntry { card, at: Instant::now() });
+        let mut cards = sh.lookups.lock();
+        if let Lookup::Smart(g) = &req.query {
+            cards.retain(|k, _| !g.same_as(k)); // an earlier reading of the same item
+        }
+        cards.insert(req.key, LookupEntry { card, at: Instant::now() });
     }
 }
 

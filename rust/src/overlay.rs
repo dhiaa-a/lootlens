@@ -506,7 +506,7 @@ pub fn render_samples(sh: &Shared, out: &std::path::Path) {
     use crate::style::Style;
     use crate::trade::LookupCard;
     use crate::valuation::value_label;
-    let (w, h) = (1180i32, 620i32);
+    let (w, h) = (1180i32, 760i32);
     let mut fonts = Fonts::load();
     let mut icons: HashMap<String, Option<Icon>> = HashMap::new();
     let cfg = sh.cfg.read().clone();

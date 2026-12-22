@@ -41,7 +41,9 @@ Meta Pixel and New Relic, Discord role integration. Not affiliated with GGG.
   registering an OAuth application with GGG; if you want that, it's a separate decision (and GGG's approval).
 
 ## Status (2026-12-22)
-- **Built:** loot per map (HUD + Maps tab + `zones.csv`), price explorer (Prices tab), thin-data flags, stack counts, the open tab's total
+- **Built (new):** currency per hour from what you picked up (HUD "Made", Earnings tab), liquidation value of the open tab in div and chaos with the share that
+  sells easily, a market-priced loot filter (Filter tab), and estimates for rare items. See RESEARCH.md, "Similar tools and data sources".
+- **Built:** loot per map (HUD + Earnings tab + `zones.csv`), price explorer (Prices tab), thin-data flags, stack counts, the open tab's total
   beside the stash, and the last value per tab (Stash tab + `wealth.json`).
 - **Naming:** the per-map figure is loot *seen*, not picked up, so it is an upper bound on profit and is labelled that way.
 - **Limits:** stack counts at 1440p only; the digit 8 has not been seen yet, so those stacks count as 1 and the total shows `≥`.

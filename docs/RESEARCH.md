@@ -138,9 +138,34 @@ check suggest screen reading at the least. Memory reading can't be ruled out, an
 ### Item lookup design
 - poe.ninja has no base-item or magic-item prices for PoE2, so those use the official trade API
   (`/api/trade2/search/poe2/<league>` then `/fetch/<ids>`; static `data/items` + `data/stats` give 3,535 base types
-  and ~3,800 mod templates). Rate limits seen: search 5/10 s, fetch 12/4 s; we do 2 requests per lookup, >= 1.4 s apart.
+  and ~3,800 mod templates). Two requests per lookup.
 - Query: base type + rarity + item-level bracket (normal) or recognised mods at >= 90% of the rolled value (magic).
 - Output: low / average / high of the cheapest 10 listings, total listing count and cautions. Asking prices only.
+
+### Similar tools and data sources (2026-12-22)
+
+| Source | What it offers | Use for LootLens |
+|---|---|---|
+| [poe.ninja API](https://poe.ninja/docs/api) | Economy endpoints open to third parties, PoE2 prices refreshed hourly; the builds API is not; desktop apps "should proxy" and heavy use is blocked | Kept: one refresh per hour with ETag. **If LootLens is ever distributed, it needs a small proxy** |
+| [GGG developer API](https://www.pathofexile.com/developer/docs/reference) | Account stashes are PoE1 only. PoE2 has currency-exchange and item-filter endpoints, both behind an approved OAuth app | Not usable without GGG's approval. Item-filter access could update your online filter directly |
+| [DillaPoE2Stat](https://github.com/DoofDilla/dillapoe2stat) | Inventory value per map; its README says GGG switched off the inventory API it relied on | Confirms that reading the screen is the way that keeps working |
+| [StashSage](https://rheinze08.github.io/StashSage) | Machine-learned rare prices for PoE2; the hosted API needs manual approval on Discord | Not used: needs an account. Possible second opinion later |
+| [Exiled Exchange 2](https://github.com/Kvan7/Exiled-Exchange-2) | Price check that prefills the trade search (totals for resistances/life, item class instead of base) and lets you tune it | Its idea of totals + class is what smart pricing automates; LootLens also does the loosening and the estimate |
+| [FilterBlade / NeverSink](https://www.filterblade.xyz) | Filters with economy tiers from poe.ninja; automatic updates are a paid feature | LootLens puts its own price rules in front of whatever filter you use |
+
+### Loot filter design
+- First matching block wins, so price rules go in front of an otherwise unchanged copy. Only names the base filter already uses are written: an unknown base type makes the game reject the
+  whole file ([filter reference](https://www.pathofexile.com/item-filter/about)). Uniques are promoted only if *every* unique on that base is worth 1 div.
+- The game does not notice a changed file; it has to be reloaded in the options.
+
+### Smart prices for rare items: design
+- Steps: read (Ctrl+C text, or the tooltip) → reduce to 3-6 search keys → search the item class at 90% then 80% of each value → require one stat fewer until at least 4 listings match → estimate from the
+  cheapest six, one per seller, without lone bait prices.
+- Movement speed, skill levels, spirit and extra projectiles are always required: they decide the price.
+- Items that lack one stat set a floor. If a few listings do match on everything, the estimate lies between that floor and their price; if none do, the card says "at least".
+- **Trade-site limits (from its headers):** searches 5 per 10 s, 15 per 60 s, 30 per 5 min (then a 30-min block), 600 per 6 h; fetches 12 per 4 s, 16 per 12 s, 50 per 5 min. The client follows the headers,
+  keeps one request in reserve per window, and remembers a block across restarts.
+@@EVAL@@
 
 ## 5. How LootLens aims to beat DivineFlow
 

@@ -264,6 +264,11 @@ pub fn keys(g: &GearText, data: &TradeData) -> Vec<Key> {
             if score < 97.0 || nums.is_empty() {
                 continue;
             }
+            if t.ends_with("% increased movement speed") {
+                // the total also counts fractured and crafted speed
+                keys.push(Key { label: m.clone(), target: Target::Stat("pseudo.pseudo_increased_movement_speed".into()), value: v, must: true });
+                continue;
+            }
             // "Adds 5 to 10": the site compares the average
             let value = nums.iter().sum::<f64>() / nums.len() as f64;
             keys.push(Key { label: m.clone(), target: Target::Stat(def.id.clone()), value, must: any(DRIVERS) });
@@ -392,7 +397,7 @@ mod tests {
         let k = keys(&g, &data());
         let value = |t: Target| k.iter().find(|k| k.target == t).unwrap_or_else(|| panic!("{t:?} missing: {k:?}")).value;
         let pseudo = |s: &str| Target::Stat(format!("pseudo.pseudo_total_{s}"));
-        assert!(k[0].must && k[0].target == Target::Stat("explicit.ms".into()));
+        assert!(k[0].must && k[0].target == Target::Stat("pseudo.pseudo_increased_movement_speed".into()));
         assert_eq!(value(pseudo("elemental_resistance")), 30.0 + 36.0 + 17.0); // the rune is not the item's
         assert_eq!(value(pseudo("chaos_resistance")), 17.0);
         assert_eq!(value(pseudo("life")), 139.0);
@@ -422,7 +427,7 @@ mod tests {
         let g = parse_gear(BOOTS).unwrap();
         let k = keys(&g, &data());
         let b = body("armour.boots", true, &k, 2, 0.85);
-        assert_eq!(b["query"]["stats"][0]["filters"][0], json!({"id": "explicit.ms", "value": {"min": 30.0}}));
+        assert_eq!(b["query"]["stats"][0]["filters"][0], json!({"id": "pseudo.pseudo_increased_movement_speed", "value": {"min": 30.0}}));
         assert_eq!(b["query"]["stats"][1]["value"]["min"], 2);
         assert!((b["query"]["filters"]["equipment_filters"]["filters"]["ar"]["min"].as_f64().unwrap() - 1020.0).abs() <= 1.0);
         assert!(b["query"]["filters"].get("misc_filters").is_none()); // corrupted items compare with anything
