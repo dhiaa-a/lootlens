@@ -287,10 +287,10 @@ pub fn scanner_thread(sh: Arc<Shared>) {
             save_snapshot(&frame, &fr);
         }
 
-        // --- currency exchange open: show and count nothing (held briefly, one misread frame must not flash prices)
+        // --- market open: show and count nothing (held briefly, one misread frame must not flash prices)
         if fr.market {
             if market_seen.is_none() {
-                log::info!("currency exchange open: prices hidden");
+                log::info!("market open: prices hidden");
             }
             market_seen = Some(Instant::now());
         }
@@ -298,7 +298,7 @@ pub fn scanner_thread(sh: Arc<Shared>) {
             *sh.marks.lock() = Marks::default();
             sh.follow.lock().clear();
             hover = None;
-            sh.hud.lock().status = "currency exchange open: prices hidden".into();
+            sh.hud.lock().status = "market open: prices hidden".into();
             std::thread::sleep(Duration::from_millis(cfg.scan_interval_ms).saturating_sub(t_start.elapsed()).max(Duration::from_millis(30)));
             continue;
         }

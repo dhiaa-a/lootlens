@@ -1,7 +1,10 @@
 //! Frame -> OCR -> matched item detections. Synchronous and pure, so the same
 //! code runs in the live scanner, the `--scan` command and the tests.
 
+use std::sync::LazyLock;
 use std::time::Instant;
+
+use regex::Regex;
 
 use crate::matcher::{Detection, ItemMatcher, Kind, normalize, ratio100};
 use crate::ocr::{OcrLine, WindowsOcr, to_ocr_gray};
@@ -11,7 +14,7 @@ pub struct FrameResult {
     pub dets: Vec<Detection>,
     pub lines: Vec<OcrLine>,
     pub ocr_ms: f64,
-    /// The currency exchange is open: nothing is priced.
+    /// The market or the currency exchange is open: nothing is priced.
     pub market: bool,
 }
 
@@ -34,7 +37,7 @@ impl Pipeline {
         let lines = crate::matcher::join_split(self.ocr.recognize_bands(&gray, w, h, band, 24.max(band / 4)));
         let ocr_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let m = 6;
-        let market = market_open(&lines);
+        let market = market_open(&lines, w, h);
         let panels = upgrade_panels(&lines);
         let dets = self
             .matcher
@@ -42,7 +45,7 @@ impl Pipeline {
             .into_iter()
             // a label cut by the window edge reads as a different, shorter name
             .filter(|d| d.line.x > m && d.line.y > m && d.line.x + d.line.w < w - m && d.line.y + d.line.h < h - m)
-            .filter(|d| !market && !in_upgrade_panel(&d.line, &panels, h))
+            .filter(|d| !market && !in_upgrade_panel(&d.line, &panels, h) && !is_price_tag(d, &lines, h) && !is_socketed(d, &lines, h))
             .map(|mut d| {
                 d.style = label_style(bgra, w, h, d.line.x, d.line.y, d.line.w, d.line.h);
                 // tooltip headers are brighter than the labels on the ground
@@ -67,11 +70,37 @@ pub fn load_bgra(path: &str) -> anyhow::Result<(Vec<u8>, i32, i32)> {
     Ok((buf, w, h))
 }
 
-/// Is the currency exchange open? Prices are already on screen there, so the overlay stays out of the way.
+/// Is the market (item search) or the currency exchange open? Prices are already on screen there, so the
+/// overlay stays out of the way.
 /// Any one of its fixed texts is enough: a tooltip or the item list can cover the others.
-pub fn market_open(lines: &[OcrLine]) -> bool {
+pub fn market_open(lines: &[OcrLine], w: i32, h: i32) -> bool {
     let has = |what: &str, min: f64| lines.iter().any(|l| ratio100(&normalize(&l.text), what) >= min);
-    has("currency exchange", 85.0) || has("market ratio", 85.0) || (has("i want", 95.0) && has("i have", 95.0))
+    // the title of the left panel; its first word is often lost
+    let title = lines.iter().any(|l| l.x + l.w < w / 3 && l.y < h / 9 && matches!(normalize(&l.text).as_str(), "the market" | "market"));
+    title || has("negotiable price", 85.0) || has("currency exchange", 85.0) || has("market ratio", 85.0) || (has("i want", 95.0) && has("i have", 95.0))
+}
+
+/// The asking price at the bottom of a listed item's tooltip ("5x Divine Orb", then the gold fee) is not an
+/// item. It has the item's modifiers right above it, on the same centre line.
+fn is_price_tag(d: &Detection, lines: &[OcrLine], h: i32) -> bool {
+    let s = h as f32 / 1440.0;
+    let l = &d.line;
+    d.kind == Kind::Ground && lines.iter().filter(|m| {
+        let up = l.cy() - m.cy();
+        (m.cx() - l.cx()).abs() < 60.0 * s && up > 10.0 * s && up < 330.0 * s && TOOLTIP_BODY.is_match(&m.text)
+    }).count() >= 2
+}
+static TOOLTIP_BODY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\d+%|^\W*\+\d+.* to |\b(increased|corrupted|requires|item level|quality|evasion rating|energy shield)\b").unwrap());
+
+/// The tooltip of a rune that already sits in the hovered item: its type follows the name directly, while one
+/// that can be sold has its stack size there.
+fn is_socketed(d: &Detection, lines: &[OcrLine], h: i32) -> bool {
+    let s = h as f32 / 1440.0;
+    d.kind == Kind::Hover && lines.iter().any(|m| {
+        let down = m.cy() - d.line.cy();
+        down > 10.0 * s && down < 66.0 * s && (m.cx() - d.line.cx()).abs() < 30.0 * s
+            && matches!(normalize(&m.text).as_str(), "rune" | "soul core" | "idol" | "talisman")
+    })
 }
 
 /// Panels of things in the world that currency can be spent on (essence monsters, strongboxes). The rewards
@@ -100,10 +129,36 @@ mod tests {
     #[test]
     fn the_exchange_is_recognised() {
         let l = |t: &str| OcrLine::new(t, 679, 163, 313, 25);
-        assert!(market_open(&[l("CURRENCY EXCHANGE"), l("Chaos Orb")]));
-        assert!(market_open(&[l("G MARKET RATIO")]));
-        assert!(market_open(&[l("I WANT"), l("I HAVE")]));
-        assert!(!market_open(&[l("Currency in room"), l("I HAVE"), l("INVENTORY")]));
+        assert!(market_open(&[l("CURRENCY EXCHANGE"), l("Chaos Orb")], 2560, 1440));
+        assert!(market_open(&[l("G MARKET RATIO")], 2560, 1440));
+        assert!(market_open(&[l("I WANT"), l("I HAVE")], 2560, 1440));
+        assert!(!market_open(&[l("Currency in room"), l("I HAVE"), l("INVENTORY")], 2560, 1440));
+        assert!(market_open(&[OcrLine::new("MARKET", 414, 82, 122, 23)], 2560, 1440));
+        assert!(!market_open(&[OcrLine::new("MARKET", 1414, 582, 122, 23)], 2560, 1440)); // a label in town
+    }
+
+    fn det(name: &str, x: i32, y: i32, w: i32, kind: Kind) -> Detection {
+        Detection { name: name.into(), qty: 1, score: 100.0, line: OcrLine::new(name, x, y, w, 19), kind, style: Style::Other }
+    }
+
+    #[test]
+    fn the_asking_price_of_a_listed_item_is_not_an_item() {
+        // two real merchant tooltips
+        let vest = [OcrLine::new("100% INCREASED EVASION RATING WHEN ON FULL LIFE", 675, 326, 575, 18), OcrLine::new("CORRUPTED", 901, 367, 122, 17)];
+        assert!(is_price_tag(&det("Divine Orb", 863, 458, 200, Kind::Ground), &vest, 1440));
+        let boots = [OcrLine::new("+36% TO COLD RESISTANCE", 346, 476, 279, 19), OcrLine::new("+13% TO COLD AND CHAOS RESISTANCES", 277, 505, 419, 19)];
+        assert!(is_price_tag(&det("Divine Orb", 465, 555, 122, Kind::Ground), &boots, 1440));
+        // a pile of drops stays a pile of drops
+        let pile = [OcrLine::new("14X BREACH SPLINTER", 863, 400, 200, 19), OcrLine::new("WAYSTONE (TIER 15)", 863, 360, 200, 19)];
+        assert!(!is_price_tag(&det("Divine Orb", 863, 458, 200, Kind::Ground), &pile, 1440));
+    }
+
+    #[test]
+    fn a_rune_inside_the_hovered_item_is_not_priced() {
+        let d = det("Greater Desert Rune", 1059, 287, 288, Kind::Hover);
+        assert!(is_socketed(&d, &[OcrLine::new("RUNE", 1177, 338, 56, 17)], 1440));
+        // the same tooltip for one in the stash
+        assert!(!is_socketed(&d, &[OcrLine::new("STACK SIZE: 2/10", 1118, 342, 171, 23), OcrLine::new("RUNE", 1177, 371, 56, 17)], 1440));
     }
 
     #[test]
