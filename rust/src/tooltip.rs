@@ -138,13 +138,14 @@ fn read_rare(chain: &[&OcrLine], header: &OcrLine, anchor: &OcrLine, base: &str,
             g.corrupted = true;
         } else if let Some((k, v)) = t.split_once(':') {
             let v = v.trim().to_string();
-            if k.starts_with("Quality") {
+            if k.trim().eq_ignore_ascii_case("quality") {
                 g.quality = v.chars().filter(char::is_ascii_digit).collect::<String>().parse().unwrap_or(0.0);
             } else {
                 g.props.push((k.trim().to_string(), v));
             }
         } else if data.match_stat(t).is_some() {
-            g.mods.push(t.to_string());
+            // the game prints small capitals, which OCR reports as capitals
+            g.mods.push(if t.chars().any(|c| c.is_lowercase()) { t.to_string() } else { t.to_lowercase() });
         } else if blue(l) {
             unread += 1;
         }
@@ -292,7 +293,7 @@ mod tests {
         const GREY: [u8; 3] = [127, 127, 127];
         const BLUE: [u8; 3] = [136, 136, 255];
         const YELLOW: [u8; 3] = [255, 255, 119];
-        let spec: Vec<(OcrLine, [u8; 3])> = [("Gale Snare", YELLOW), ("Heavy Belt", YELLOW), ("Belt", GREY), ("Quality: +12%", GREY), ("Requires: Level 40", GREY), ("Item Level: 81", GREY),
+        let spec: Vec<(OcrLine, [u8; 3])> = [("Gale Snare", YELLOW), ("Heavy Belt", YELLOW), ("Belt", GREY), ("QUALITY: +12%", GREY), ("Requires: Level 40", GREY), ("Item Level: 81", GREY),
             ("Has 2 Charm Slots", BLUE), ("+60 to maximum Life", BLUE), ("+31% to Fire Resistance", BLUE), ("+7 to Something Unreadable Here", BLUE)]
             .iter().enumerate().map(|(i, (t, c))| { let wd = 20 + t.len() as i32 * 9; (OcrLine::new(t, 500 - wd / 2, 100 + 30 * i as i32, wd, 22), *c) }).collect();
         let (img, w, h) = frame(&spec);

@@ -62,6 +62,17 @@ fn scan_image(path: &str, cfg: &Config) -> Result<()> {
             println!("  LINE @({:>4},{:>4}) {:>4}x{:<3} {:?}", l.x, l.y, l.w, l.h, l.text);
         }
     }
+    if let Ok(data) = trade::load_trade_data(trade::TradeClient::new(&cfg.lookup_contact).agent()) {
+        for t in tooltip::analyze_all(&fr.lines, &bgra, w, h, &data) {
+            println!("  TOOLTIP {} ({:?}), {} modifier lines not understood", t.title(), t.rarity, t.unmatched_mods);
+            if let Some(g) = &t.gear {
+                println!("    {g:?}");
+                for k in smart::keys(g, &data) {
+                    println!("    compares {}{}", k.label, if k.must { " (required)" } else { "" });
+                }
+            }
+        }
+    }
     for d in &fr.dets {
         let val = valuation::value_label(&prices, &d.name, d.qty, d.style)
             .and_then(|p| p.value_ex)
