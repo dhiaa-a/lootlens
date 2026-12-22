@@ -310,7 +310,9 @@ pub fn scanner_thread(sh: Arc<Shared>) {
                     if let Some(sum) = &scan.panels[0] {
                         wealth.observe_stash(sum, &of(0), now);
                     }
-                    if let Some(sum) = &scan.panels[1] {
+                    // scenery can look like an empty grid; the panel's title cannot be faked
+                    let titled = fr.lines.iter().any(|l| l.x > frame.w / 2 && l.y < frame.h / 9 && l.text.to_uppercase().contains("INVENT"));
+                    if let Some(sum) = scan.panels[1].as_ref().filter(|_| titled) {
                         wealth.observe_inventory(sum, now);
                         let mut earnings = sh.earnings.lock();
                         for g in earnings.observe(&of(1), scan.panels[0].is_some(), now) {

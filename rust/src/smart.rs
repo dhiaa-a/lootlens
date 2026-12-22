@@ -256,7 +256,7 @@ pub fn keys(g: &GearText, data: &TradeData) -> Vec<Key> {
         } else if ["to strength", "to dexterity", "to intelligence"].iter().any(|a| t.ends_with(a)) {
             attrs += v;
         } else if any(FILLER)
-            || (armour && any(&["armour", "evasion", "energy shield", "block chance"])) // already in the defences
+            || (armour && !t.contains("also applies") && any(&["armour", "evasion", "energy shield", "block chance"])) // already in the defences
             || (attack && (t.contains("attack speed") || (t.contains("damage") && !t.contains("critical")))) // already in the dps
         {
             continue;

@@ -307,10 +307,10 @@ impl Limiter {
     }
 }
 
-/// Our own ceiling for searches and fetches together. Besides its stated limits the site has an unstated one: twice a
-/// fast series got a 10-minute block without any limit headers (about 12 requests in 13 s, about 26 in 62 s). The
-/// block probably covers the player's own trade browsing too, so stay far below: 5 in 10 s, 12 in a minute.
-const PACE: &str = "6:10,13:60";
+/// Our own ceiling for searches and fetches together. Besides its stated limits the site has an unstated one: three
+/// test series got a 10-minute block without any limit headers (12 requests in 13 s, 26 in 62 s, and 12 a minute kept
+/// up for two minutes). The block probably covers the player's own trade browsing too, so stay at half of that.
+const PACE: &str = "6:30,7:60";
 
 fn block_file() -> PathBuf {
     cache_file("trade_block.txt")
@@ -360,6 +360,7 @@ impl TradeClient {
 
     fn call(&self, lim: &Mutex<Limiter>, req: ureq::Request, body: Option<&Value>) -> Result<Value> {
         let (mut lim, mut pace) = (lim.lock(), self.pace.lock());
+        pace.blocked_until = pace.blocked_until.max(saved_block()); // another LootLens process may have been blocked
         let wait = lim.wait(unix_now()).max(pace.wait(unix_now()));
         if wait > MAX_WAIT_S && !self.patient {
             bail!("trade site limit reached: next lookup in {wait:.0} s");

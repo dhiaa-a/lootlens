@@ -165,9 +165,14 @@ check suggest screen reading at the least. Memory reading can't be ruled out, an
 - Items that lack one stat set a floor. If a few listings do match on everything, the estimate lies between that floor and their price; if none do, the card says "at least".
 - **Trade-site limits (from its headers):** searches 5 per 10 s, 15 per 60 s, 30 per 5 min (then a 30-min block), 600 per 6 h; fetches 12 per 4 s, 16 per 12 s, 50 per 5 min. The client follows the headers,
   keeps one request in reserve per window, and remembers a block across restarts.
-- **There is also an unstated limit.** Two fast evaluation runs (about 26 requests in 62 s, then 12 in 13 s) were answered with a 10-minute block that carried no limit headers. The exact threshold is
-  unknown and was not probed. LootLens now stays at 5 requests per 10 s and 12 per minute in total, about 3-4 rares per minute.
-@@EVAL@@
+- **There is also an unstated limit.** Three evaluation runs (26 requests in 62 s; 12 in 13 s; 12 a minute for two minutes) each ended in a 10-minute block that carried no limit headers. The exact
+  threshold is unknown and is not worth probing. LootLens now stays at 5 requests per 30 s and 6 per minute in total, one or two rares per minute.
+- **Accuracy: not established.** 23 real listings were estimated. Asking prices are a poor yardstick: the estimate was below the asking price for 21 of them, often because
+  thousands of rares at least as good are listed for about 1 ex. That shows the search finds cheaper equivalents, not that the estimate is what a sale would bring.
+
+### Self-check on live recordings (2026-12-22)
+- `--record` saves the game picture with what LootLens decided. The first 26 frames (one map) showed: scenery mistaken for an open, empty inventory (booked -28 ex), and a hovered stack of 14 priced as 1
+  because OCR split "STACK SIZE:" from "14/300". Both fixed. Grid scores: open 14 and up, 8 under a tooltip, scenery up to 5.7.
 
 ## 5. How LootLens aims to beat DivineFlow
 

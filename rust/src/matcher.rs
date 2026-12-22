@@ -138,10 +138,18 @@ impl ItemMatcher {
     /// Match all lines and classify each as a ground label or a hover tooltip.
     /// Tooltips are priced but never counted as drops.
     pub fn detect(&self, lines: &[OcrLine]) -> Vec<Detection> {
+        // two-digit sizes often arrive in two pieces: "STACK SIZE:" and, right next to it, "14/300"
+        let whole = |l: &OcrLine| match lines.iter().find(|r| {
+            let gap = r.x - (l.x + l.w);
+            (0..=l.h * 2).contains(&gap) && (r.cy() - l.cy()).abs() < 0.6 * l.h as f32
+        }) {
+            Some(r) if l.text.to_lowercase().trim_end_matches([':', ';', '.', ' ']).ends_with("stack size") => format!("{} {}", l.text, r.text),
+            _ => l.text.clone(),
+        };
         let stacks: Vec<(&OcrLine, u32)> = lines
             .iter()
             .filter_map(|l| {
-                STACK.captures(&l.text).and_then(|s| {
+                STACK.captures(&whole(l)).and_then(|s| {
                     let d: String = s[1].chars().filter(|c| c.is_ascii_digit()).collect();
                     d.parse().ok().map(|n| (l, n))
                 })
@@ -262,6 +270,13 @@ mod tests {
         let ex = d.iter().find(|d| d.name == "Exalted Orb").unwrap();
         assert_eq!((ex.kind, ex.qty), (Kind::Hover, 7));
         assert_eq!(d.iter().find(|d| d.name == "Divine Orb").unwrap().kind, Kind::Ground);
+    }
+
+    #[test]
+    fn split_stack_size_is_joined() {
+        // seen live: hovering 14 Breach Splinters priced one
+        let lines = vec![OcrLine::new("EXALTED ORB", 1691, 885, 224, 22), OcrLine::new("STACK SIZE:", 1704, 937, 119, 18), OcrLine::new("14/300", 1834, 937, 65, 23)];
+        assert_eq!((m().detect(&lines)[0].kind, m().detect(&lines)[0].qty), (Kind::Hover, 14));
     }
 
     #[test]

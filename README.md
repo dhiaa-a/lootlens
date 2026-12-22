@@ -43,7 +43,7 @@ Other commands:
 .\run.ps1 --stash-scan frame.png                   # recognise the stash/inventory items of a snapshot
 .\run.ps1 -Python                                  # the older Python build
 .\run.ps1 --record                                 # also save what it saw and decided to ~/.lootlens/recordings (game window only, newest 300)
-cd rust; cargo test --release                      # 92 tests
+cd rust; cargo test --release                      # 93 tests
 ```
 
 ## What it does
@@ -88,7 +88,7 @@ cd rust; cargo test --release                      # 92 tests
   armour is judged by its defences and weapons by their damage per second, filler modifiers are dropped. It then searches the whole item class for rares at
   least as good, and relaxes the search step by step until there is something to compare with. The card shows an estimate, the price that sells
   fast, how many stats the comparables share, and what it was judged by. "At least" means the comparables lack something your item has.
-  The trade site limits how much you may ask: about 3 rares per minute and 10-15 per 5 minutes. LootLens paces itself and tells you when to wait.
+  The trade site limits how much you may ask: about one or two rares per minute. LootLens paces itself and tells you when to wait.
 - **Read-only.** No memory reading, no injected input, no packet capture. Only screen pixels, `Client.txt`,
   and the clipboard after *you* press Ctrl+C. The overlay is excluded from screen capture, so OCR never reads its
   own badges (this also hides it from OBS; `--no-exclude` shows it).

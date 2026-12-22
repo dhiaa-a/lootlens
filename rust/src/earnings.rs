@@ -4,8 +4,8 @@
 //! honest figure is what ended up in your bags. Whenever the inventory is visible its priced items are
 //! compared with the previous look:
 //!
-//! - you were on a map since the previous look: what is new is income; what is missing was used up, unless
-//!   the stash is open (then you are already dropping things off);
+//! - you were on a map since the previous look: what is new is income; what is missing was used up, but
+//!   only if you never left the map (otherwise you dropped it off);
 //! - you never left town or the hideout: items are only moving between bags, stash and trades. A quick grab
 //!   from the stash looks exactly like loot, so nothing is recorded. Sales and crafting there are not seen.
 //!
@@ -39,6 +39,7 @@ pub struct Earnings {
     bag: Option<Bag>,        // last accepted look
     outside: bool,           // on a map right now
     farmed: bool,            // on a map at some point since that look
+    home: bool,              // in town or hideout at some point since that look
     pending: Option<(Bag, bool)>, // a look waiting for a second one that agrees
     path: Option<PathBuf>,
 }
@@ -88,6 +89,7 @@ impl Earnings {
     pub fn zone(&mut self, safe: bool) {
         self.outside = !safe;
         self.farmed |= !safe;
+        self.home |= safe;
     }
 
     /// One look at the inventory. `marks` are its priced items. Returns what was booked, if anything.
@@ -113,13 +115,14 @@ impl Earnings {
                     continue;
                 };
                 let d = qb as i64 - qa as i64;
-                if d > 0 || (d < 0 && !stash_open) {
+                if d > 0 || (d < 0 && !stash_open && !self.home) {
                     booked.push(Gain { at: now, name: n.clone(), qty: d, ex: d as f64 * unit });
                 }
             }
         }
         self.bag = Some(next);
         self.farmed = self.outside;
+        self.home = !self.outside;
         if !booked.is_empty() {
             self.gains.retain(|g| now - g.at <= KEEP_S);
             self.gains.extend(booked.iter().cloned());

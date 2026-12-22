@@ -23,7 +23,8 @@ const GRID_BG: [u8; 3] = [7, 7, 9]; // empty cell colour icons are composited on
 
 pub const MIN_SCORE: f32 = 0.80; // below this the icon is not one we know
 pub const TIE: f32 = 0.03; // candidates within this of the best are "the same icon" for pricing
-pub const GRID_OPEN: f32 = 4.0;
+/// Measured on 42 frames: open panels score 14 and up (8 under a tooltip), scenery up to 5.7.
+pub const GRID_OPEN: f32 = 6.5;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Grid {
