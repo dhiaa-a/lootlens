@@ -48,12 +48,15 @@ impl ZoneTracker {
     /// Sample history for screenshots (`LOOTLENS_SEED_ZONES=1`, test mode only).
     pub fn seeded(now: f64) -> Self {
         let mut t = Self::new();
-        let runs = [("Canal Hideout", 1800.0, 240.0, 0.0, 0), ("Kedge Bay", 1500.0, 610.0, 1250.0, 14), ("Tavakai's Dream", 820.0, 505.0, 3890.0, 22),
-                    ("Journey's End", 300.0, 380.0, 410.0, 6)];
+        // zone, seconds since it ended, how long it took, value, drops
+        let runs = [("Greenhouse", 5200.0, 480.0, 133.0, 10), ("Kedge Bay", 4100.0, 398.0, 75.0, 7), ("Tavakai's Dream", 2700.0, 610.0, 371.0, 17), ("Journey's End", 2050.0, 455.0, 96.0, 8),
+                    ("Kedge Bay", 1500.0, 366.0, 52.0, 6), ("Necropolis", 887.0, 538.0, 214.0, 14), ("Canal Hideout", 767.0, 120.0, 0.0, 0), ("Greenhouse", 355.0, 412.0, 118.0, 9)];
         for (zone, ago, dur, val, drops) in runs {
+            t.events.push((now - ago, val));
             t.history.push(ZoneRun { zone: zone.into(), start: now - ago - dur, end: now - ago, value_ex: val, drops, gold: 0 });
         }
-        t.current = Some(ZoneRun { zone: "Act 6".into(), start: now - 95.0, end: now, value_ex: 312.0, drops: 3, gold: 0 });
+        t.events.push((now, 42.0));
+        t.current = Some(ZoneRun { zone: "Sinter Rift".into(), start: now - 260.0, end: now, value_ex: 42.0, drops: 4, gold: 0 });
         t
     }
 

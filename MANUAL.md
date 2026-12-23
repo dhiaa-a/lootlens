@@ -35,9 +35,18 @@ estimate with a range. Nothing to tick. If it says *rough guess*, take it as one
 You can copy several in a row: they wait in line, about three a minute, because the trade site limits searches.
 
 **Open a stash tab** and the line under it shows what the whole tab would sell for. Valuable items get a thin frame.
+`Ctrl+Alt+I` lists the most valuable ones.
+
+![value of a stash tab](docs/stash.jpg)
 
 **The line above your experience bar** shows what you made in the last 1 and 2 hours, and what this map dropped.
 What you made is worked out from your inventory, so open it now and then.
+
+![the line above the experience bar](docs/line.jpg)
+
+**Every map** is in the options under **Earnings**, with its value and value per hour. That counts what dropped, picked up or not.
+
+![earnings per map](docs/earnings.png)
 
 ## Shortcuts
 

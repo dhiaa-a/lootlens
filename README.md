@@ -15,6 +15,35 @@
 Free, with all the code here. Prices come from [poe.ninja](https://poe.ninja) and the official trade site.
 Works best at 2560x1440 with the game in English; Windows 10 or 11.
 
+## What it looks like
+
+**What a stash tab is worth.** Every stack is counted and priced; the total stands under the tab, and the valuable items get a thin frame.
+`Ctrl+Alt+I` adds the list on the right.
+
+![a stash tab with its total value](docs/stash.jpg)
+
+**Any item you hover**, and an estimate for rare gear from similar items on the trade site.
+
+<p><img src="docs/hover.jpg" alt="price on a tooltip" width="56%"> <img src="docs/gear.jpg" alt="estimate for a rare helmet" width="40%"></p>
+
+**What you make, while you play.** One line above the experience bar: the last hour, the last two, and this map.
+
+![the line above the experience bar](docs/line.jpg)
+
+`Ctrl+Alt+I` shows the details: this map, its value per hour, and the last drops.
+
+![details while playing](docs/details.jpg)
+
+**Every map you ran**, with its value and value per hour, so you can see which ones pay.
+
+![earnings per map](docs/earnings.png)
+
+**The whole market**: search any price, or see what is rising and falling this week.
+
+![rising prices](docs/prices.png)
+
+<sub>The earnings, the gear estimate and the total of all tabs are example numbers. "Per map" counts what dropped, picked up or not.</sub>
+
 ## Build it yourself
 
 You need [Rust](https://rustup.rs) and the Visual Studio C++ build tools.

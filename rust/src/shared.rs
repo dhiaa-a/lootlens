@@ -88,13 +88,17 @@ pub struct Shared {
 
 impl Shared {
     pub fn new(cfg: Config, prices: Arc<PriceBook>, lookup_tx: Sender<LookupReq>, test_mode: bool) -> Arc<Self> {
+        let mut hud = HudState::default();
+        if test_mode && std::env::var_os("LOOTLENS_SEED_ZONES").is_some() {
+            (hud.session.started, hud.session.total_ex) = (unix_now() - 5700.0, 1101.0);
+        }
         Arc::new(Self {
             cfg: RwLock::new(cfg),
             prices,
             game: RwLock::new(GameWin::default()),
             follow: Mutex::new(FollowerCore::new()),
             frame: Mutex::new(Arc::new(FollowFrame::default())),
-            hud: Mutex::new(HudState::default()),
+            hud: Mutex::new(hud),
             zones: Mutex::new(if test_mode && std::env::var_os("LOOTLENS_SEED_ZONES").is_some() { ZoneTracker::seeded(crate::util::unix_now()) } else if test_mode { ZoneTracker::new() } else { ZoneTracker::load() }),
             wealth: Mutex::new(if test_mode && std::env::var_os("LOOTLENS_SEED_ZONES").is_some() { Wealth::seeded(crate::util::unix_now()) } else if test_mode { Wealth::default() } else { Wealth::load() }),
             earnings: Mutex::new(if test_mode && std::env::var_os("LOOTLENS_SEED_ZONES").is_some() { Earnings::seeded(crate::util::unix_now()) } else if test_mode { Earnings::default() } else { Earnings::load() }),

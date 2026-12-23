@@ -142,8 +142,12 @@ fn preview_cli(path: &str, out: &str, cfg: Config) -> Result<()> {
     let scan = engine::build_icon_lib(&prices).map(|lib| stash::scan_frame(bgra, w, h, &lib, true, &|n| prices.exalted_value(n, 1)));
     let (tx, _rx) = crossbeam_channel::unbounded();
     let sh = Shared::new(cfg, prices, tx, true);
-    if let Some(it) = items.iter().find(|i| !i.hover && i.payload.as_ref().is_some_and(|p| p.value_ex.is_some())) {
-        let p = it.payload.as_ref().unwrap();
+    if std::env::var_os("LOOTLENS_SEED_ZONES").is_some() {
+        for (name, qty, ago) in [("Vaal Orb", 2, 140.0), ("Chaos Orb", 1, 70.0)] {
+            sh.hud.lock().session.add(tracker::DropEvent { name: name.into(), qty, value_ex: sh.prices.exalted_value(name, qty), at: util::unix_now() - ago });
+        }
+    }
+    for p in items.iter().filter(|i| !i.hover).filter_map(|i| i.payload.as_ref()).filter(|p| p.value_ex.is_some()) {
         sh.hud.lock().session.add(tracker::DropEvent { name: p.label.clone(), qty: p.qty, value_ex: p.value_ex, at: util::unix_now() });
     }
     overlay::render_preview(&sh, bgra, w, h, &items, scan.as_ref(), std::env::args().any(|a| a == "--details"), std::path::Path::new(out));

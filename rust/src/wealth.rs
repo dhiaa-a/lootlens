@@ -95,7 +95,7 @@ impl Wealth {
         };
         Wealth {
             tabs: vec![tab("2\u{00d7} Divine Orb", 910.0, 640.0, 31, 4, false, 300.0), tab("15\u{00d7} Liquid Verisium", 920.0, 1010.0, 42, 9, false, 4000.0),
-                       tab("Mirror of Kalandra", 5200.0, 5200.0, 7, 41, true, 90000.0)],
+                       tab("120\u{00d7} Chaos Orb", 1560.0, 1490.0, 38, 2, false, 9000.0)],
             inventory_ex: 36.0, inventory_seen: now - 300.0, ..Default::default()
         }
     }
