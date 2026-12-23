@@ -175,6 +175,24 @@ pub fn title(g: &GearText) -> String {
     t
 }
 
+/// What poe.ninja says for any copy.
+pub fn usual_ex(g: &GearText, prices: &PriceBook) -> Option<f64> {
+    if g.rarity != "Unique" {
+        return None;
+    }
+    prices.unique(&g.name, &g.base).map(|u| prices.to_exalted(u.divine))
+}
+
+/// Below this (in exalted orbs) a unique has to be special to be worth a search.
+const CHEAP_EX: f64 = 5.0;
+
+/// A cheap unique that is no better than the others: its usual price is all there is to say.
+pub fn ordinary(g: &GearText, usual_ex: Option<f64>) -> bool {
+    let rolls: Option<Vec<f64>> = g.rolls.iter().filter(|r| r.hi > r.lo && !r.unwanted()).map(Roll::score).collect(); // None: some are unread
+    g.rarity == "Unique" && usual_ex.is_some_and(|u| u < CHEAP_EX) && !g.corrupted && g.enchants.is_empty() && wanted_sockets(g).is_none() && !g.rolls.iter().any(|r| r.optional)
+        && rolls.is_some_and(|s| s.iter().sum::<f64>() <= 0.75 * s.len() as f64 && s.iter().all(|x| *x < 0.95))
+}
+
 /// How many sockets anyone can put on an item of this class.
 fn usual_sockets(class: &str) -> u32 {
     match category(class) {
@@ -320,6 +338,17 @@ mod tests {
         assert!(body(&plain, &[], 0)["query"]["filters"].get("equipment_filters").is_none());
         assert_eq!(title(&g), "Foxshade · corrupted · rolls 42%");
         assert!(cautions(&gear(&["+110 to evasion rating"], true, None))[0].contains("Ctrl+C"));
+    }
+
+    #[test]
+    fn only_special_copies_of_a_cheap_unique_are_searched() {
+        let plain = gear(&["+95 to Evasion Rating", "+24 to Dexterity", "Adds 9 to 17 Cold Damage"], false, None);
+        assert!(ordinary(&plain, Some(1.0)));
+        assert!(!ordinary(&plain, Some(40.0)) && !ordinary(&plain, None));
+        assert!(!ordinary(&gear(&["+95 to Evasion Rating", "+24 to Dexterity", "Adds 9 to 17 Cold Damage"], true, None), Some(1.0))); // corrupted
+        assert!(!ordinary(&gear(&["+95 to Evasion Rating", "+30 to Dexterity", "Adds 9 to 17 Cold Damage"], false, None), Some(1.0))); // a perfect roll
+        assert!(!ordinary(&gear(&["+95 to Evasion Rating", "Adds 9 to 17 Cold Damage"], false, None), Some(1.0))); // one was not read
+        assert!(!ordinary(&gear(&["+95 to Evasion Rating", "+24 to Dexterity", "Adds 9 to 17 Cold Damage"], false, Some(3)), Some(1.0))); // extra sockets
     }
 
     #[test]

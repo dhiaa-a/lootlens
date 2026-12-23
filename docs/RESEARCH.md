@@ -237,3 +237,13 @@ check suggest screen reading at the least. Memory reading can't be ruled out, an
   in the 104 frames. The same measure could trigger a second reading.
 - Ctrl+C text is exact, so each copy is a free check of the tooltip, the stash picture and the stack number.
 - Not covered: a wrong but valid item name, unless it is copied.
+
+### "Next lookup in 30 s" after Ctrl+C (2026-12-23)
+- One item took 2 to 5 requests of the 6 per minute we allow ourselves (PACE), so the third item within a minute failed, or a
+  lookup stopped half way. The site was never the one to refuse; raising PACE would only trade our wait for its 10-minute block.
+- Fewer requests: searches and offers are remembered for 30 minutes (hovering, then copying the same item costs nothing), the offers
+  of two searches come in one request (checked: the site accepts ids from different searches), and cheap uniques with ordinary
+  rolls are not searched on hover. Every such search in the log had come back with the usual 1 ex.
+- No more refusals: a lookup starts when there is room for a search and its offers, the rest waits in line with a countdown.
+- Only a break the site itself asks for is reported as such; uniques still show their usual price then.
+- Also seen in the headers: 600 searches and 1000 offer requests per 6 hours. Three items a minute for more than 3 hours would reach it.

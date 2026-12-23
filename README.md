@@ -43,7 +43,7 @@ Other commands:
 .\run.ps1 --stash-scan frame.png                   # recognise the stash/inventory items of a snapshot
 .\run.ps1 -Python                                  # the older Python build
 .\run.ps1 --record                                 # also save what it saw and decided to ~/.lootlens/recordings (game window only, newest 300)
-cd rust; cargo test --release                      # 119 tests
+cd rust; cargo test --release                      # 123 tests
 ```
 
 ## What it does
@@ -91,7 +91,9 @@ cd rust; cargo test --release                      # 119 tests
   armour is judged by its defences and weapons by their damage per second, filler modifiers are dropped. It then searches the whole item class for rares at
   least as good, and relaxes the search step by step until there is something to compare with. The card shows an estimate, the price that sells
   fast, how many stats the comparables share, and what it was judged by. "At least" means the comparables lack something your item has.
-  The trade site limits how much you may ask: about one or two rares per minute. LootLens paces itself and tells you when to wait.
+  The trade site limits how much you may ask: about three items per minute. Copy as many as you like: up to six wait in line, the newest
+  first, and the card counts down to their turn. Answers are kept for 30 minutes, so looking at the same item again is free, and a cheap
+  unique with ordinary rolls shows its poe.ninja price without a search (`Ctrl+C` searches anyway).
 - **Uniques by version, not just by name**: corruption, sockets and how good the rolls are decide the search, next to the usual poe.ninja price.
   The tooltip does not say how many sockets there are, so press `Ctrl+C` on corrupted gear to include them.
 - **Read-only.** No memory reading, no injected input, no packet capture. Only screen pixels, `Client.txt`,

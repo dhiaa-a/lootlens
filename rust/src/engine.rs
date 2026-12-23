@@ -257,18 +257,20 @@ pub fn scanner_thread(sh: Arc<Shared>) {
                 let (key, title) = (g.key(), g.title());
                 let mut cards = sh.lookups.lock();
                 // copied again: the answer is there already, or on its way
-                if let Some((_, e)) = cards.iter().find(|(k, e)| is_fresh(e) && (e.copied && **k == key || !g.corrupted && crate::uniques::same_rolls(&key, k))) {
+                if let Some((_, e)) = cards.iter().find(|(k, e)| is_fresh(e) && e.card.state != LookupState::Usual && (e.copied && **k == key || !g.corrupted && crate::uniques::same_rolls(&key, k))) {
                     if e.card.state != LookupState::Pending {
                         sh.hud.lock().clip = Some((crate::trade::clip_text(&e.card, &|ex| sh.prices.format_ex(ex, &cfg.display_unit)), unix_now()));
                     }
                     continue;
                 }
                 cards.retain(|k, _| !g.same_as(k));
-                cards.insert(key.clone(), LookupEntry { card: LookupCard { title: title.clone(), state: LookupState::Pending, ..Default::default() }, at: Instant::now(), copied: true });
+                cards.insert(key.clone(), LookupEntry::pending(title.clone(), true));
                 drop(cards);
-                sh.hud.lock().clip = Some((format!("{}: looking for comparable items...", g.name), unix_now()));
+                // the usual price is known at once; this copy's own price follows
+                let usual = crate::uniques::usual_ex(&g, &sh.prices).map(|u| format!("any copy about {}, ", sh.prices.format_ex(u, &cfg.display_unit))).unwrap_or_default();
+                sh.hud.lock().clip = Some((format!("{}: {usual}looking for comparable items...", g.name), unix_now()));
                 log::info!("smart price requested (Ctrl+C): {key}");
-                let _ = sh.lookup_tx.send(LookupReq { key, title, query: Lookup::Smart(Box::new(g)), copied: true });
+                let _ = sh.lookup_tx.send(LookupReq { key, title, query: Lookup::Smart(Box::new(g)), copied: true, again: false });
             } else if let Some(item) = parse_item_text(&text) {
                 sh.hud.lock().clip = Some((clip_line(&sh, &item, &cfg.display_unit), unix_now()));
             }
@@ -670,7 +672,7 @@ fn tooltip_item(
     if let Some(t) = tip.as_mut().filter(|t| t.rarity == crate::style::Rarity::Unique) {
         t.gear = t.gear.take().and_then(|mut g| crate::uniques::identify(&mut g, &sh.prices).then_some(g));
         t.unmatched_mods = 0; // unread rolls are listed on the card
-        usual_ex = t.gear.as_ref().and_then(|g| sh.prices.unique(&g.name, &g.base)).map(|u| sh.prices.to_exalted(u.divine));
+        usual_ex = t.gear.as_ref().and_then(|g| crate::uniques::usual_ex(g, &sh.prices));
     }
     *read = tip.as_ref().and_then(|t| t.gear.clone());
     let request = tip.as_ref().and_then(|t| match &t.gear {
@@ -693,11 +695,15 @@ fn tooltip_item(
     // a rare takes several searches out of a small allowance: be sure the player means it
     // (and give a missed name the chance to be read, or the same item would be searched for twice)
     let nameless = tip.gear.as_ref().is_some_and(|g| g.name.is_empty()) && key.ends_with('|');
-    let dwell = cfg.lookup_dwell_ms.max(if nameless { 3000 } else if tip.gear.is_some() { 1000 } else { 0 });
+    let ordinary = tip.gear.as_ref().is_some_and(|g| crate::uniques::ordinary(g, usual_ex)); // no search needed
+    let dwell = cfg.lookup_dwell_ms.max(if nameless { 3000 } else if tip.gear.is_some() && !ordinary { 1000 } else { 0 });
     if hover.as_ref().is_none_or(|h| h.0 != key) {
         *hover = Some((key.clone(), Instant::now(), false));
     }
     let h = hover.as_mut().unwrap();
+    if h.2 && !sh.lookups.lock().contains_key(&key) {
+        h.2 = false; // it lost its place in line: ask again
+    }
     if tip.unmatched_mods > 0 {
         title += &format!(" ({} unread)", tip.unmatched_mods);
     }
@@ -705,12 +711,20 @@ fn tooltip_item(
         h.2 = true;
         let cached = sh.lookups.lock().get(&key).is_some_and(is_fresh);
         if !cached {
-            sh.lookups.lock().insert(key.clone(), LookupEntry { card: LookupCard { title: title.clone(), state: LookupState::Pending, ..Default::default() }, at: Instant::now(), copied: false });
-            log::info!("lookup requested: {key}");
-            let _ = sh.lookup_tx.send(LookupReq { key: key.clone(), title: title.clone(), query, copied: false });
+            if ordinary {
+                let caution = tip.gear.as_ref().map(crate::uniques::cautions).unwrap_or_default();
+                sh.lookups.lock().insert(key.clone(), LookupEntry::new(LookupCard { title: title.clone(), state: LookupState::Usual, caution, ..Default::default() }, false));
+            } else {
+                sh.lookups.lock().insert(key.clone(), LookupEntry::pending(title.clone(), false));
+                log::info!("lookup requested: {key}");
+                let _ = sh.lookup_tx.send(LookupReq { key: key.clone(), title: title.clone(), query, copied: false, again: false });
+            }
         }
     }
-    let mut card = sh.lookups.lock().get(&key).map(|e| e.card.clone())?;
+    let mut card = sh.lookups.lock().get_mut(&key).map(|e| {
+        e.wanted = Instant::now();
+        e.card.clone()
+    })?;
     card.usual_ex = usual_ex;
     card.extra_l = (tip.header.x - tip.left).max(0) as f32;
     card.extra_r = (tip.right - (tip.header.x + tip.header.w)).max(0) as f32;

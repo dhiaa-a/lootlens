@@ -248,7 +248,18 @@ impl Painter<'_> {
         // (text, size, bold, colour, gap above)
         let mut rows: Vec<(String, f32, bool, Color, f32)> = vec![(card.title.clone(), F_TITLE, true, GOLD, 0.0)];
         match &card.state {
-            LookupState::Pending => rows.push(("looking up listings…".into(), F_SMALL, false, DIM, 3.0)),
+            LookupState::Pending => {
+                let left = card.due - crate::util::unix_now();
+                let text = if left > 1.0 { format!("in line for the trade site, about {left:.0} s") } else { "looking up listings…".into() };
+                rows.push((text, F_SMALL, false, DIM, 3.0));
+            }
+            LookupState::Usual => {
+                let ex = card.usual_ex.unwrap_or(0.0);
+                rows.push((format!("about {}", fmt(ex)), F_MAIN, true, tier_color(ex, self.rates.exalted), 3.0));
+                rows.push(("any copy (poe.ninja), ordinary rolls".into(), F_SMALL, false, WHITE, 1.0));
+                rows.extend(card.caution.iter().map(|c| (format!("⚠ {c}"), F_SMALL, false, WARN, 2.0)));
+                rows.push(("Ctrl+C: search for one like it".into(), F_SMALL, false, DIM, 1.0));
+            }
             LookupState::Failed(e) => rows.push((e.clone(), F_SMALL, false, DOWN, 3.0)),
             LookupState::NoListings => {
                 rows.push(("no listings found".into(), F_SMALL, false, DIM, 3.0));
@@ -288,7 +299,7 @@ impl Painter<'_> {
                 }
             }
         }
-        if let Some(u) = card.usual_ex {
+        if let Some(u) = card.usual_ex.filter(|_| card.state != LookupState::Usual) {
             rows.push((format!("any copy: {} (poe.ninja)", fmt(u)), F_SMALL, false, DIM, 2.0));
         }
         let mut w = 0.0f32;
@@ -549,15 +560,16 @@ pub fn render_samples(sh: &Shared, out: &std::path::Path) {
         p.lookup_card(&it, (x, y), &pay);
     };
     let base = LookupCard { title: "Heavy Belt · ilvl 81".into(), smart: None, usual_ex: None, state: LookupState::Ready, low_ex: 1.0, avg_ex: 1.0, high_ex: 1.0, total: 3377, sampled: 10,
-                            caution: vec!["crowded (3377 listings): asking prices race to the bottom".into()], extra_l: 90.0, extra_r: 90.0 };
+                            caution: vec!["crowded (3377 listings): asking prices race to the bottom".into()], extra_l: 90.0, extra_r: 90.0, due: 0.0 };
     card(10, 60.0, 290.0, base.clone());
     card(11, 400.0, 290.0, LookupCard { title: "Heavy Belt · ilvl 82 · magic, 2 mods".into(), low_ex: 12.0, avg_ex: 61.5, high_ex: 240.0, total: 38, sampled: 10,
          caution: vec!["wide spread: the average is skewed".into()], ..base.clone() });
     card(12, 760.0, 290.0, LookupCard { title: "Stellar Amulet · ilvl 80 · magic, 1 mod".into(), low_ex: 450.0, avg_ex: 520.0, high_ex: 600.0, total: 2, sampled: 2,
          caution: vec!["thin market (2 listings): price unreliable".into()], ..base.clone() });
-    card(13, 60.0, 450.0, LookupCard { title: "Heavy Belt · ilvl 81".into(), state: LookupState::Pending, ..Default::default() });
-    card(14, 400.0, 450.0, LookupCard { title: "Gold Ring · ilvl 79".into(), state: LookupState::Failed("trade site rate limit: retry in 10s".into()), ..Default::default() });
+    card(13, 60.0, 450.0, LookupCard { title: "Heavy Belt · ilvl 81".into(), state: LookupState::Pending, due: unix_now() + 14.4, usual_ex: Some(1.0), ..Default::default() });
+    card(14, 400.0, 450.0, LookupCard { title: "Gold Ring · ilvl 79".into(), state: LookupState::Failed("the trade site wants a break: ready in 9 min".into()), ..Default::default() });
     card(15, 760.0, 450.0, LookupCard { title: "Lapis Amulet · ilvl 70".into(), state: LookupState::NoListings, ..Default::default() });
+    card(19, 1160.0, 290.0, LookupCard { title: "Gloomform · rolls 44%".into(), state: LookupState::Usual, usual_ex: Some(1.0), ..Default::default() });
     let smart = |confidence, matched, at_least| Some(crate::smart::Estimate { confidence, matched, of: 5, sellers: 9, at_least,
         keys: ["30% increased Movement Speed", "life 139", "elemental resistance 83", "chaos resistance 17", "armour 1200"].map(String::from).to_vec() });
     card(16, 60.0, 600.0, LookupCard { title: "Monument Greaves · ilvl 78 · rare".into(), low_ex: 240.0, avg_ex: 420.0, high_ex: 900.0, total: 23, smart: smart(Confidence::High, 5, false), caution: vec![], ..base.clone() });
