@@ -1,0 +1,11 @@
+{
+  "name": "lootlens-inbox",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev --local",
+    "deploy": "wrangler deploy",
+    "pull": "node pull.mjs"
+  },
+  "devDependencies": { "wrangler": "^4" }
+}

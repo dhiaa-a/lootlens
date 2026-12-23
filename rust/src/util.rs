@@ -67,7 +67,11 @@ pub fn init_logging() {
     }
     let dir = app_dir();
     let _ = std::fs::create_dir_all(&dir);
-    let file = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("lootlens-rs.log")).ok();
+    let path = dir.join("lootlens-rs.log");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 5_000_000) {
+        let _ = std::fs::rename(&path, dir.join("lootlens-rs.old.log"));
+    }
+    let file = std::fs::OpenOptions::new().create(true).append(true).open(path).ok();
     let logger: &'static L = Box::leak(Box::new(L(parking_lot::Mutex::new(file))));
     let _ = log::set_logger(logger).map(|()| log::set_max_level(log::LevelFilter::Info));
     // a crash should leave a line in the log, not just vanish

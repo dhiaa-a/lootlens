@@ -1,0 +1,11 @@
+{
+  "name": "lootlens",
+  "main": "worker.js",
+  "compatibility_date": "2026-05-01",
+  "workers_dev": false, // reached through front/, see there
+  "preview_urls": false,
+  "observability": { "enabled": false },
+  "triggers": { "crons": ["17 4 * * *"] },
+  "d1_databases": [{ "binding": "DB", "database_name": "lootlens", "database_id": "db90d230-ed26-437d-81c5-fb88971d4344" }],
+  "ratelimits": [{ "name": "LIMIT", "namespace_id": "7301", "simple": { "limit": 30, "period": 60 } }]
+}

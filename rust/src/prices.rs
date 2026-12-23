@@ -21,7 +21,6 @@ use crate::uniques::{SpecMod, UniqueSpec};
 use crate::util::unix_now;
 
 const BASE: &str = "https://poe.ninja/poe2/api";
-const USER_AGENT: &str = "LootLens/0.3 (PoE2 loot price overlay)";
 const EXCHANGE_TYPES: &[&str] = &[
     "Currency", "Fragments", "Abyss", "UncutGems", "LineageSupportGems", "Essences", "SoulCores", "Idols", "Runes",
     "Ritual", "Expedition", "Delirium", "Breach", "Verisium", "Forgemarks",
@@ -82,7 +81,7 @@ pub struct PriceBook {
 impl PriceBook {
     pub fn new(cache_dir: PathBuf, league: &str) -> Self {
         let _ = std::fs::create_dir_all(&cache_dir);
-        let agent = ureq::AgentBuilder::new().user_agent(USER_AGENT).timeout(Duration::from_secs(20)).build();
+        let agent = ureq::AgentBuilder::new().user_agent(&crate::share::user_agent()).timeout(Duration::from_secs(20)).build();
         Self { cache_dir, requested_league: league.to_string(), inner: RwLock::new(Inner::default()), agent }
     }
 

@@ -38,7 +38,7 @@ Meta Pixel and New Relic, Discord role integration. Not affiliated with GGG.
   duration, value, value/hour; persist to `~/.lootlens/zones.csv`; show the current map on the HUD and a history table in the options window.
 - **Price explorer:** a tab in the options window that searches the ~1,860 priced names and lists the biggest 7-day movers, with volume and thin-data warnings.
 - **Needs GGG approval (not built):** reading *all* tabs at once, background syncing while you're away, guild stash. That requires
-  registering an OAuth application with GGG; if you want that, it's a separate decision (and GGG's approval).
+  registering an OAuth application with GGG.
 
 ## Status (2026-12-22)
 - **Built (new):** currency per hour from what you picked up (HUD "Made", Earnings tab), liquidation value of the open tab in div and chaos with the share that
@@ -50,7 +50,7 @@ Meta Pixel and New Relic, Discord role integration. Not affiliated with GGG.
 - Method and evidence: RESEARCH.md, "Stack counts" and "Review".
 
 ## Labelled for later
-- **Floating (on-ground) price badges**: still not perfect (the badge can drift from the label while the camera moves). Parked per your call; the hover label
+- **Floating (on-ground) price badges**: still not perfect (the badge can drift from the label while the camera moves). Parked: the hover label
   is the primary view for now. The follower and smoother are covered by tests, so the remaining work is tuning on real traces.
 - Community strategies / trade board: would need hosting.
 - Standard-vs-league margin view.

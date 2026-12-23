@@ -7,8 +7,8 @@
 //! - Ctrl+C on an item: its text is exact, so it is compared with what was read from the screen
 //!
 //! Each finding is reported once per session with the whole frame (JPEG), an exact crop (PNG) and every line read
-//! (JSON), in `~/.lootlens/reports/<session>/`, next to a readable `report.md`. Nothing leaves the computer; the
-//! oldest pictures go first when the folder passes [`MAX_BYTES`].
+//! (JSON), in `~/.lootlens/reports/<session>/`, next to a readable `report.md`. These files stay on the computer (what
+//! may be sent is in share.rs); the oldest pictures go first when the folder passes [`MAX_BYTES`].
 
 use crossbeam_channel::{Sender, bounded};
 use regex::Regex;
@@ -338,7 +338,7 @@ impl Reporter {
     }
 }
 
-fn rgb(f: &FullFrame, (x, y, w, h): Rect4) -> Option<image::RgbImage> {
+pub fn rgb(f: &FullFrame, (x, y, w, h): Rect4) -> Option<image::RgbImage> {
     let mut out = Vec::with_capacity((w * h * 3) as usize);
     for r in y..y + h {
         let row = &f.data[((r * f.w + x) * 4) as usize..((r * f.w + x + w) * 4) as usize];

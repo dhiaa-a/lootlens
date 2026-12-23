@@ -49,11 +49,19 @@ impl WindowsOcr {
         }
     }
 
-    pub fn new(language: &str) -> Result<Self> {
-        let lang = Language::CreateLanguage(&HSTRING::from(language))?;
-        if !OcrEngine::IsLanguageSupported(&lang)? {
-            bail!("Windows OCR language '{language}' is not installed (Settings > Time & language > Language & region)");
-        }
+    /// Reads the game's English text: with US English if Windows has it, else any English, else any language in Latin letters.
+    pub fn new() -> Result<Self> {
+        let us = Language::CreateLanguage(&HSTRING::from("en-US"))?;
+        let lang = if OcrEngine::IsLanguageSupported(&us)? { us } else {
+            let known: Vec<Language> = OcrEngine::AvailableRecognizerLanguages()?.into_iter().collect();
+            let tag = |l: &Language| l.LanguageTag().map(|t| t.to_string()).unwrap_or_default();
+            let latin = |l: &&Language| l.Script().is_ok_and(|s| s == "Latn");
+            match known.iter().find(|l| tag(l).starts_with("en")).or_else(|| known.iter().find(latin)) {
+                Some(l) => l.clone(),
+                None => bail!("add English in Windows Settings > Time & language > Language & region, then restart LootLens"),
+            }
+        };
+        log::info!("reading text with Windows OCR ({})", lang.LanguageTag()?);
         let engine = OcrEngine::TryCreateFromLanguage(&lang)?;
         let max_dim = OcrEngine::MaxImageDimension().unwrap_or(2600) as i32;
         Ok(Self { engine, max_dim })

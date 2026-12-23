@@ -10,16 +10,33 @@ use std::sync::LazyLock;
 
 static AREA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"Generating level \d+ area "([^"]+)"|\[SCENE\] Set Source \[(.+?)\]"#).unwrap());
 
-const CANDIDATES: &[&str] = &[
-    r"C:\Program Files (x86)\Steam\steamapps\common\Path of Exile 2\logs\Client.txt",
-    r"C:\Program Files (x86)\Grinding Gear Games\Path of Exile 2\logs\Client.txt",
-    r"C:\Program Files\Grinding Gear Games\Path of Exile 2\logs\Client.txt",
-    r"D:\SteamLibrary\steamapps\common\Path of Exile 2\logs\Client.txt",
-    r"E:\SteamLibrary\steamapps\common\Path of Exile 2\logs\Client.txt",
-];
+const FOLDER: &str = "Path of Exile 2";
 
+/// Where the game may be installed: Steam's own list of libraries, what the standalone client wrote down, and the usual folders.
+fn game_folders() -> Vec<PathBuf> {
+    let mut out = vec![];
+    let steam = crate::win::user_setting(r"Software\Valve\Steam", "SteamPath").unwrap_or_else(|| r"C:\Program Files (x86)\Steam".into());
+    let libraries = std::fs::read_to_string(PathBuf::from(&steam).join(r"steamapps\libraryfolders.vdf")).unwrap_or_default();
+    out.extend(std::iter::once(steam).chain(steam_libraries(&libraries)).map(|l| PathBuf::from(l).join(r"steamapps\common").join(FOLDER)));
+    out.extend(crate::win::user_setting(r"Software\GrindingGearGames\Path of Exile 2", "InstallLocation").map(PathBuf::from));
+    for disk in crate::win::disks() {
+        let places = [r"Program Files (x86)\Grinding Gear Games", r"Program Files\Grinding Gear Games", "Grinding Gear Games", "Games", "", r"SteamLibrary\steamapps\common"];
+        out.extend(places.iter().map(|p| PathBuf::from(&disk).join(p).join(FOLDER)));
+        out.extend([r"Program Files\Epic Games", "Epic Games"].iter().map(|p| PathBuf::from(&disk).join(p).join("PathOfExile2")));
+    }
+    out
+}
+
+fn steam_libraries(vdf: &str) -> Vec<String> {
+    vdf.lines().filter_map(|l| l.trim().strip_prefix("\"path\"")).map(|p| p.trim().trim_matches('"').replace(r"\\", r"\")).collect()
+}
+
+/// The log the game wrote to last, or the one from the settings.
 pub fn find_client_log(over: &str) -> Option<PathBuf> {
-    std::iter::once(over).chain(CANDIDATES.iter().copied()).filter(|p| !p.is_empty()).map(PathBuf::from).find(|p| p.exists())
+    if !over.is_empty() && PathBuf::from(over).exists() {
+        return Some(over.into());
+    }
+    game_folders().iter().map(|d| d.join(r"logs\Client.txt")).filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p))).max().map(|f| f.1)
 }
 
 pub struct ClientLogTail {
@@ -133,6 +150,12 @@ pub fn parse_item_text(text: &str) -> Option<CopiedItem> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn steam_lists_its_libraries() {
+        let vdf = "\"libraryfolders\"\n{\n\t\"0\"\n\t{\n\t\t\"path\"\t\t\"C:\\\\Program Files (x86)\\\\Steam\"\n\t\t\"label\"\t\t\"\"\n\t}\n\t\"1\"\n\t{\n\t\t\"path\"\t\t\"D:\\\\Spiele\"\n";
+        assert_eq!(super::steam_libraries(vdf), [r"C:\Program Files (x86)\Steam", r"D:\Spiele"].map(|s| s.replace(r"\\", r"\")));
+    }
 
     #[test]
     fn a_trial_entrance_is_safe_but_the_trial_is_not() {

@@ -23,6 +23,23 @@ const UP: Color32 = Color32::from_rgb(110, 210, 120);
 const DOWN: Color32 = Color32::from_rgb(235, 95, 85);
 const WARN: Color32 = Color32::from_rgb(240, 170, 70);
 
+static ICON: std::sync::LazyLock<Arc<egui::IconData>> = std::sync::LazyLock::new(|| {
+    let img = image::load_from_memory(include_bytes!("../../installer/icon.png")).map(|i| i.to_rgba8()).unwrap_or_default();
+    Arc::new(egui::IconData { width: img.width(), height: img.height(), rgba: img.into_raw() })
+});
+
+/// Larger and brighter than egui's own text.
+fn readable(ctx: &egui::Context) {
+    ctx.style_mut(|s| {
+        for (kind, px) in [(egui::TextStyle::Body, 15.0), (egui::TextStyle::Button, 15.0), (egui::TextStyle::Heading, 21.0)] {
+            s.text_styles.insert(kind, egui::FontId::proportional(px));
+        }
+        s.visuals.widgets.noninteractive.fg_stroke.color = Color32::from_gray(205);
+        s.visuals.widgets.inactive.fg_stroke.color = Color32::from_gray(225);
+        s.spacing.item_spacing.y = 5.0;
+    });
+}
+
 #[derive(Default)]
 struct PriceUi {
     search: String,
@@ -36,6 +53,8 @@ pub struct OptionsHost {
     show_options: Arc<AtomicBool>,
     tab: Arc<AtomicUsize>,
     prices_ui: Arc<Mutex<PriceUi>>,
+    started: std::time::Instant,
+    asked: bool, // the first-start question was put this time
 }
 
 impl OptionsHost {
@@ -50,7 +69,7 @@ impl OptionsHost {
             pui.mode = m.parse().unwrap_or(0);
         }
         let open = std::env::var_os("LOOTLENS_OPEN_OPTIONS").is_some();
-        Self { sh, show_options: Arc::new(AtomicBool::new(open)), tab: Arc::new(AtomicUsize::new(tab)), prices_ui: Arc::new(Mutex::new(pui)) }
+        Self { sh, show_options: Arc::new(AtomicBool::new(open)), tab: Arc::new(AtomicUsize::new(tab)), prices_ui: Arc::new(Mutex::new(pui)), started: std::time::Instant::now(), asked: false }
     }
 
     fn options_window(&mut self, ctx: &egui::Context) {
@@ -60,17 +79,38 @@ impl OptionsHost {
         let (sh, flag, tab, pui) = (self.sh.clone(), self.show_options.clone(), self.tab.clone(), self.prices_ui.clone());
         ctx.show_viewport_deferred(
             egui::ViewportId::from_hash_of("lootlens-options"),
-            egui::ViewportBuilder::default().with_title(crate::win::OPTIONS_TITLE).with_inner_size([700.0, 640.0]).with_always_on_top(),
+            {
+                let b = egui::ViewportBuilder::default().with_title(crate::win::OPTIONS_TITLE).with_inner_size([760.0, 660.0]).with_always_on_top().with_icon(ICON.clone());
+                // developer aid: LOOTLENS_OPEN_OPTIONS=x,y opens it there without taking the focus
+                match std::env::var("LOOTLENS_OPEN_OPTIONS").ok().and_then(|v| v.split_once(',').and_then(|(x, y)| Some([x.parse::<f32>().ok()?, y.parse().ok()?]))) {
+                    Some(at) => b.with_position(at).with_active(false),
+                    None => b,
+                }
+            },
             move |ctx, _class| {
+                readable(ctx);
                 let mut c = sh.cfg.read().clone();
                 let mut changed = false;
                 egui::CentralPanel::default().show(ctx, |ui| {
+                    let (status, newer) = { let h = sh.hud.lock(); (h.status.clone(), h.newer.clone()) };
+                    if status.starts_with("OCR unavailable") {
+                        ui.label(RichText::new(status).color(WARN));
+                    }
+                    if c.share_reports.is_none() {
+                        changed |= welcome(ui, &mut c);
+                        return;
+                    }
                     ui.horizontal(|ui| {
                         ui.heading("LootLens");
                         ui.add_space(12.0);
                         for (i, name) in ["Settings", "Earnings", "Prices", "Stash", "Filter"].iter().enumerate() {
                             if ui.selectable_label(tab.load(Ordering::Relaxed) == i, *name).clicked() {
                                 tab.store(i, Ordering::Relaxed);
+                            }
+                        }
+                        if let Some(v) = newer {
+                            if ui.button(RichText::new(format!("Download {v}")).color(GOLD)).clicked() {
+                                crate::win::open("https://github.com/dhiaa-a/lootlens/releases/latest");
                             }
                         }
                     });
@@ -99,7 +139,59 @@ impl OptionsHost {
     }
 }
 
-fn settings_tab(ui: &mut egui::Ui, ctx: &egui::Context, sh: &Shared, flag: &AtomicBool, c: &mut crate::config::Config) -> bool {
+/// The first start: how it works, and the one question. Nothing is sent before it is answered, and closing the window is no answer.
+fn welcome(ui: &mut egui::Ui, c: &mut crate::config::Config) -> bool {
+    ui.add_space(4.0);
+    ui.heading("Welcome to LootLens");
+    ui.add_space(6.0);
+    ui.label("Start Path of Exile 2 in Windowed Fullscreen, with the game in English. Prices then appear by themselves:");
+    for t in ["on the tooltip of any item you hover", "on valuable drops on the ground", "under your stash: what the whole tab would sell for"] {
+        ui.label(format!("  \u{2022} {t}"));
+    }
+    ui.add_space(8.0);
+    egui::Grid::new("keys").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
+        for (k, t) in [("Ctrl+C", "price the item under the cursor exactly"), ("Ctrl+Alt+I", "details: what you made, last drops"), ("Ctrl+Alt+U", "prices in exalted, chaos or divine"),
+            ("Ctrl+Alt+L", "hide or show the overlay"), ("Ctrl+Alt+O", "options and Quit")] {
+            ui.label(RichText::new(k).strong().color(GOLD));
+            ui.label(t);
+            ui.end_row();
+        }
+    });
+    ui.add_space(14.0);
+    ui.separator();
+    ui.add_space(6.0);
+    ui.heading("Help make it better?");
+    ui.add_space(4.0);
+    ui.label("When LootLens misreads an item, it can send that mistake to its developer: the words it got wrong and a small picture of just that \
+        label, tooltip or stash cell. Never your whole screen, and nothing about your account.");
+    ui.label("You can switch it off or delete what you sent at any time in the options.");
+    if ui.link("Exactly what is sent").clicked() {
+        crate::win::open("https://github.com/dhiaa-a/lootlens/blob/main/PRIVACY.md");
+    }
+    ui.add_space(10.0);
+    let mut answer = None;
+    ui.horizontal(|ui| {
+        if ui.add_sized([200.0, 32.0], egui::Button::new("Yes, send mistakes")).clicked() {
+            answer = Some(true);
+        }
+        if ui.add_sized([200.0, 32.0], egui::Button::new("No, send nothing")).clicked() {
+            answer = Some(false);
+        }
+    });
+    if let Some(yes) = answer {
+        set_sharing(c, yes);
+    }
+    answer.is_some()
+}
+
+fn set_sharing(c: &mut crate::config::Config, yes: bool) {
+    c.share_reports = Some(yes);
+    if yes && c.share_id.is_empty() {
+        c.share_id = crate::share::new_id();
+    }
+}
+
+fn settings_tab(ui: &mut egui::Ui, ctx: &egui::Context, sh: &Arc<Shared>, flag: &AtomicBool, c: &mut crate::config::Config) -> bool {
     let mut changed = false;
     ui.label(RichText::new("In game: Ctrl+Alt+I details · U currency · M minimum value · K gear prices · L hide").weak());
     ui.add_space(8.0);
@@ -130,11 +222,13 @@ fn settings_tab(ui: &mut egui::Ui, ctx: &egui::Context, sh: &Shared, flag: &Atom
             changed |= ui.checkbox(&mut c.alert_sound, "beep").changed();
         });
         ui.end_row();
-        ui.label("Badge motion lead (ms)");
+        ui.label("Price tag motion lead (ms)");
         changed |= ui.add(egui::Slider::new(&mut c.lead_ms, -40.0..=60.0)).changed();
         ui.end_row();
         ui.label("Hovered items");
         changed |= ui.checkbox(&mut c.show_hover_badges, "price items I hover").changed();
+        ui.end_row();
+        ui.label("Drops");
         changed |= ui.checkbox(&mut c.show_ground_badges, "price tags on valuable labels on the ground").changed();
         ui.end_row();
         ui.label("Stash borders");
@@ -150,7 +244,21 @@ fn settings_tab(ui: &mut egui::Ui, ctx: &egui::Context, sh: &Shared, flag: &Atom
             if ui.button("Open folder").clicked() {
                 let dir = crate::problems::Reporter::default_root();
                 let _ = std::fs::create_dir_all(&dir);
-                let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                crate::win::open(&dir.to_string_lossy());
+            }
+        });
+        ui.end_row();
+        ui.label("Send mistakes");
+        ui.horizontal(|ui| {
+            let mut on = c.share_reports == Some(true);
+            if ui.add_enabled(c.problem_reports, egui::Checkbox::new(&mut on, "send a small cut-out of what was misread")).changed() {
+                set_sharing(c, on);
+                changed = true;
+            }
+            let (n, note) = { let h = sh.hud.lock(); (h.shared, h.share_note.clone()) };
+            ui.label(RichText::new(if note.is_empty() { format!("{n} sent") } else { note }).weak());
+            if !c.share_id.is_empty() && ui.button("Delete what I sent").clicked() {
+                crate::share::delete_sent(sh.clone());
             }
         });
         ui.end_row();
@@ -170,6 +278,11 @@ fn settings_tab(ui: &mut egui::Ui, ctx: &egui::Context, sh: &Shared, flag: &Atom
             sh.stop.store(true, Ordering::Release);
             ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
         }
+        ui.add_space(12.0);
+        if ui.link("Manual").clicked() {
+            crate::win::open("https://github.com/dhiaa-a/lootlens/blob/main/MANUAL.md");
+        }
+        ui.label(RichText::new(concat!("version ", env!("CARGO_PKG_VERSION"))).weak());
     });
     changed
 }
@@ -404,6 +517,14 @@ impl eframe::App for OptionsHost {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.sh.options_req.swap(false, Ordering::AcqRel) {
             self.show_options.store(true, Ordering::Release);
+        }
+        // put the question once per start, and never over the game
+        if !self.asked && !self.sh.test_mode && self.sh.cfg.read().share_reports.is_none() && self.started.elapsed() > Duration::from_secs(2) {
+            let playing = self.sh.game.read().hwnd.is_some_and(|h| crate::win::foreground() == h);
+            if !playing {
+                self.asked = true;
+                self.show_options.store(true, Ordering::Release);
+            }
         }
         if self.sh.stopping() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);

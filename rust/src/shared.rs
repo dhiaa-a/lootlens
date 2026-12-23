@@ -37,6 +37,9 @@ pub struct HudState {
     pub zone: Option<String>,
     pub status: String,
     pub problems: usize, // saved by the problem reports this session
+    pub shared: usize,   // of those, sent to the inbox
+    pub share_note: String,
+    pub newer: Option<String>, // version to download
     pub clip: Option<(String, f64)>,
     pub toast: Option<(String, f64)>,
 }

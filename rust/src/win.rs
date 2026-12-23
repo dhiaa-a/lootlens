@@ -2,7 +2,7 @@
 
 use std::ffi::c_void;
 use windows::Win32::Foundation::{HGLOBAL, HWND, LPARAM, POINT, RECT};
-use windows::core::BOOL;
+use windows::core::{BOOL, HSTRING, w};
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard};
 use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
@@ -202,6 +202,48 @@ pub fn spawn_hotkeys(tx: crossbeam_channel::Sender<Hotkey>) {
             }
         }
     });
+}
+
+// --------------------------------------------------------------- one copy at a time
+/// False if LootLens is running already; that copy then opens its options. The installer looks for the same mutex.
+pub fn first_copy(on_second: impl Fn() + Send + 'static) -> bool {
+    use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+    use windows::Win32::System::Threading::{CreateEventW, CreateMutexW, INFINITE, SetEvent, WaitForSingleObject};
+    unsafe {
+        let Ok(show) = CreateEventW(None, false, false, w!("LootLens.Show")) else { return true };
+        let mutex = CreateMutexW(None, false, w!("LootLens.Running")); // held until the program ends
+        if mutex.is_ok() && GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = SetEvent(show);
+            return false;
+        }
+        let show = show.0 as isize;
+        std::thread::spawn(move || {
+            while WaitForSingleObject(windows::Win32::Foundation::HANDLE(show as *mut c_void), INFINITE).0 == 0 {
+                on_second();
+            }
+        });
+        true
+    }
+}
+
+/// A text value under HKEY_CURRENT_USER.
+pub fn user_setting(key: &str, name: &str) -> Option<String> {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+    let mut buf = [0u16; 1024];
+    let mut size = std::mem::size_of_val(&buf) as u32;
+    let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, &HSTRING::from(key), &HSTRING::from(name), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr().cast()), Some(&mut size)) };
+    r.is_ok().then(|| String::from_utf16_lossy(&buf[..(size as usize / 2).saturating_sub(1)]))
+}
+
+/// "C:\\" and so on: built-in disks only, a network drive that is gone would take seconds to answer.
+pub fn disks() -> Vec<String> {
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+    (b'C'..=b'Z').map(|c| format!("{}:\\", c as char)).filter(|d| unsafe { GetDriveTypeW(&HSTRING::from(d.as_str())) } == 3).collect()
+}
+
+/// Open a web page or a folder.
+pub fn open(target: &str) {
+    let _ = std::process::Command::new("explorer").arg(target).spawn();
 }
 
 // --------------------------------------------------------------- clipboard

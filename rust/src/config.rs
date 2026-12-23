@@ -67,6 +67,8 @@ pub struct Config {
     pub stash_borders: bool, // coloured borders on valuable items in the stash/inventory
     pub price_refresh_minutes: u64,
     pub problem_reports: bool, // keep a frame when a reading looks wrong (stays on this computer)
+    pub share_reports: Option<bool>, // send what was misread, without the screen (None: not asked yet)
+    pub share_id: String,
     // --- loot filter written from market prices --------------------------------
     pub filter_min_value: f64,
     pub filter_min_unit: String,
@@ -91,12 +93,12 @@ impl Default for Config {
             display_unit: "exalted".into(),
             scan_interval_ms: 250,
             follow_hz: 60.0,
-            lead_ms: 0.0,
+            lead_ms: -40.0, // tags stay on their label; guessing ahead made them run off
             min_match_score: 86.0,
             min_show_value: 0.0,
             min_show_unit: "ex".into(),
             highlight_ex: 30.0,
-            alert_ex: 150.0,
+            alert_ex: 5.0,
             alert_sound: true,
             show_unpriced_badges: false,
             show_hover_badges: true,
@@ -104,6 +106,8 @@ impl Default for Config {
             stash_borders: true,
             price_refresh_minutes: 60,
             problem_reports: true,
+            share_reports: None,
+            share_id: String::new(),
             filter_min_value: 1.0,
             filter_min_unit: "ex".into(),
             filter_auto: true,
@@ -177,5 +181,6 @@ mod tests {
         assert_eq!(c.display_unit, "divine");
         assert_eq!(c.masks.len(), 1);
         assert_eq!(c.scan_interval_ms, 250);
+        assert_eq!(c.share_reports, None); // nobody is taken to have agreed
     }
 }

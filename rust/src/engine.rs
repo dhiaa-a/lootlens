@@ -103,6 +103,16 @@ pub fn capture_thread(sh: Arc<Shared>) {
 }
 
 pub fn refresh_thread(sh: Arc<Shared>) {
+    let look_for_update = || {
+        if let Some(v) = (!sh.test_mode).then(crate::share::newer_version).flatten() {
+            log::info!("version {v} is available");
+            let mut h = sh.hud.lock();
+            h.toast(format!("LootLens {v} is out: download it from the options (Ctrl+Alt+O)"));
+            h.newer = Some(v);
+        }
+    };
+    look_for_update();
+    let mut day = 0u64;
     let mut waited = 0u64;
     let sync_filter = || {
         if sh.cfg.read().filter_auto && !sh.test_mode {
@@ -117,6 +127,10 @@ pub fn refresh_thread(sh: Arc<Shared>) {
     while !sh.stopping() {
         std::thread::sleep(Duration::from_secs(1));
         waited += 1;
+        day += 1;
+        if day % 86_400 == 0 {
+            look_for_update();
+        }
         let every = sh.cfg.read().price_refresh_minutes.max(5) * 60;
         if waited >= every {
             waited = 0;
@@ -159,7 +173,7 @@ fn save_snapshot(f: &FullFrame, fr: &crate::pipeline::FrameResult) {
 
 pub fn scanner_thread(sh: Arc<Shared>) {
     WindowsOcr::init_thread();
-    let ocr = match WindowsOcr::new("en-US") {
+    let ocr = match WindowsOcr::new() {
         Ok(o) => o,
         Err(e) => {
             log::error!("OCR unavailable: {e}");
@@ -184,6 +198,7 @@ pub fn scanner_thread(sh: Arc<Shared>) {
     let report_root = if sh.test_mode { std::env::var_os("LOOTLENS_REPORTS").map(Into::into) } else { Some(crate::problems::Reporter::default_root()) };
     let mut reporter = report_root.map(|root| crate::problems::Reporter::new(root, local_stamp()));
     let mut judge = crate::problems::Judge::default();
+    let outbox = crate::share::Outbox::new(sh.clone());
     let mut copied: Option<Copied> = None; // Ctrl+C text still to be compared with the screen
     let mut hover: Option<(String, Instant, bool)> = None; // tooltip key, since when, lookup requested
     let csv_path = app_dir().join("drops.csv");
@@ -468,6 +483,9 @@ pub fn scanner_thread(sh: Arc<Shared>) {
                 it
             })
             .collect();
+        // the name line of the tooltip that is looked at
+        let title_at = card.as_ref().map(|c| (c.x as i32, c.y as i32, c.w as i32, c.h as i32))
+            .or_else(|| shown.and_then(|id| tracker.track(id)).map(|t| (t.x as i32, t.y as i32, t.w as i32, t.h as i32)));
         let card_shown = card.as_ref().and_then(|c| c.payload.as_ref()).and_then(|p| p.lookup.clone());
         items.extend(card);
         if let Some(rep) = reporter.as_mut().filter(|_| cfg.problem_reports) {
@@ -506,6 +524,7 @@ pub fn scanner_thread(sh: Arc<Shared>) {
                     "detections": fr.dets.iter().map(|d| format!("{:?} {}x {} score {:.0} at {},{} from {:?}", d.kind, d.qty, d.name, d.score, d.line.x, d.line.y, d.line.text)).collect::<Vec<_>>(),
                     "lines": fr.lines.iter().map(|l| serde_json::json!([l.x, l.y, l.w, l.h, l.text])).collect::<Vec<_>>(),
                 });
+                outbox.send(&frame, &found, &fr.lines, title_at);
                 rep.save(found, &frame, local_iso()[11..].to_string(), zone, info);
             }
             sh.hud.lock().problems = rep.found();

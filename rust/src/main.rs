@@ -8,6 +8,8 @@
 //!   --no-focus         don't require the game window to be focused
 //!   --no-exclude       let screenshots/OBS see the overlay
 
+#![cfg_attr(feature = "windowed", windows_subsystem = "windows")]
+
 mod actions;
 mod capture;
 mod clientlog;
@@ -28,6 +30,7 @@ mod pipeline;
 mod prices;
 mod problems;
 mod recorder;
+mod share;
 mod shared;
 mod smart;
 mod smooth;
@@ -58,7 +61,7 @@ fn scan_image(path: &str, cfg: &Config) -> Result<()> {
     let prices = PriceBook::new(util::app_dir().join("cache"), &cfg.league);
     prices.refresh(cfg.price_refresh_minutes as f64 * 60.0, false);
     let (bgra, w, h) = pipeline::load_bgra(path)?;
-    let pipe = Pipeline::new(WindowsOcr::new("en-US")?, ItemMatcher::new(&prices.names(), cfg.min_match_score), cfg.masks.clone());
+    let pipe = Pipeline::new(WindowsOcr::new()?, ItemMatcher::new(&prices.names(), cfg.min_match_score), cfg.masks.clone());
     let fr = pipe.process(&bgra, w, h);
     println!("{} OCR lines in {:.0} ms; league {}; 1 div = {} ex", fr.lines.len(), fr.ocr_ms, prices.league(), prices.rates().exalted);
     if std::env::args().any(|a| a == "--lines") {
@@ -105,7 +108,7 @@ fn preview_cli(path: &str, out: &str, cfg: Config) -> Result<()> {
     let (data, w, h) = pipeline::load_bgra(path)?;
     let frame = shared::FullFrame { data, w, h };
     let bgra = &frame.data;
-    let pipe = Pipeline::new(WindowsOcr::new("en-US")?, ItemMatcher::new(&prices.names(), cfg.min_match_score), cfg.masks.clone());
+    let pipe = Pipeline::new(WindowsOcr::new()?, ItemMatcher::new(&prices.names(), cfg.min_match_score), cfg.masks.clone());
     let fr = pipe.process(bgra, w, h);
     let notes: serde_json::Value = std::fs::read(std::path::Path::new(path).with_extension("json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     let cursor = (notes["cursor"][0].as_f64().unwrap_or(0.0), notes["cursor"][1].as_f64().unwrap_or(0.0));
@@ -154,7 +157,7 @@ fn problems_cli(files: &[String], cfg: &Config) -> Result<()> {
     let prices = PriceBook::new(util::app_dir().join("cache"), &cfg.league);
     prices.refresh(cfg.price_refresh_minutes as f64 * 60.0, false);
     let data = trade::load_trade_data(trade::TradeClient::new("").agent()).ok();
-    let pipe = Pipeline::new(WindowsOcr::new("en-US")?, ItemMatcher::new(&prices.names(), cfg.min_match_score), cfg.masks.clone());
+    let pipe = Pipeline::new(WindowsOcr::new()?, ItemMatcher::new(&prices.names(), cfg.min_match_score), cfg.masks.clone());
     let mut judge = problems::Judge::default();
     for f in files {
         let (bgra, w, h) = pipeline::load_bgra(f)?;
@@ -166,6 +169,34 @@ fn problems_cli(files: &[String], cfg: &Config) -> Result<()> {
         signs.extend(problems::unpriced_tooltip(&fr.lines).filter(|_| !fr.market));
         for s in signs {
             println!("{} ({ms:.0} ms) {}: {}", std::path::Path::new(f).file_name().unwrap_or_default().to_string_lossy(), s.kind, s.what);
+        }
+    }
+    Ok(())
+}
+
+/// `--cutouts DIR IMAGE...`: write the pictures that would be sent for saved problem reports, to check that they show nothing else.
+fn cutouts_cli(out: &std::path::Path, files: &[String]) -> Result<()> {
+    std::fs::create_dir_all(out)?;
+    let data = trade::load_trade_data(trade::TradeClient::new("").agent())?;
+    for f in files {
+        let path = std::path::Path::new(f);
+        let info: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path.with_extension("json"))?)?;
+        let int = |v: &serde_json::Value| v.as_f64().unwrap_or(0.0) as i32;
+        let lines: Vec<ocr::OcrLine> = info["lines"].as_array().into_iter().flatten().map(|l| ocr::OcrLine::new(l[4].as_str().unwrap_or(""), int(&l[0]), int(&l[1]), int(&l[2]), int(&l[3]))).collect();
+        let (bgra, w, h) = pipeline::load_bgra(f)?;
+        let cursor = (int(&info["cursor"][0]) as f32, int(&info["cursor"][1]) as f32);
+        let title = tooltip::nearest(tooltip::analyze_all(&lines, &bgra, w, h, &data), cursor).map(|t| (t.header.x, t.header.y, t.header.w, t.header.h));
+        let frame = shared::FullFrame { data: bgra, w, h };
+        for (i, p) in info["problems"].as_array().into_iter().flatten().enumerate() {
+            let kind = ["copy", "late-stack", "stack-size", "flicker", "pile", "near-miss", "no-price", "unread-mods", "stash"].into_iter().find(|k| p["kind"] == *k).unwrap_or("");
+            let rect = p["rect"].as_array().map(|r| (int(&r[0]), int(&r[1]), int(&r[2]), int(&r[3])));
+            let s = problems::Suspicion::new(kind, p["what"].as_str().unwrap_or("").into(), rect, 0.0);
+            let spot = share::cutout(&frame, &s, &lines, title);
+            let pic = spot.and_then(|r| share::picture(&frame, r));
+            println!("{} {kind}: {spot:?} {} bytes, {}", path.file_name().unwrap_or_default().to_string_lossy(), pic.as_ref().map_or(0, Vec::len), s.what);
+            if let Some(b) = pic {
+                std::fs::write(out.join(format!("{}-{}-{i}.{}", path.parent().and_then(|p| p.file_name()).unwrap_or_default().to_string_lossy(), path.file_stem().unwrap_or_default().to_string_lossy(), if b[0] == 0x89 { "png" } else { "jpg" })), b)?;
+            }
         }
     }
     Ok(())
@@ -312,6 +343,10 @@ fn main() -> Result<()> {
     let flag = |n: &str| args.iter().any(|a| a == n);
     let value = |n: &str| args.iter().position(|a| a == n).and_then(|i| args.get(i + 1)).cloned();
 
+    if flag("--version") {
+        println!("LootLens {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     let mut cfg = Config::load();
     if let Some(i) = args.iter().position(|a| a == "--scan") {
         return scan_image(args.get(i + 1).map(String::as_str).unwrap_or("frame.png"), &cfg);
@@ -321,6 +356,9 @@ fn main() -> Result<()> {
     }
     if let Some(i) = args.iter().position(|a| a == "--problems") {
         return problems_cli(&args[i + 1..], &cfg);
+    }
+    if let Some(i) = args.iter().position(|a| a == "--cutouts").filter(|i| args.len() > i + 2) {
+        return cutouts_cli(std::path::Path::new(&args[i + 1]), &args[i + 2..]);
     }
     if let Some(i) = args.iter().position(|a| a == "--stash-scan") {
         return stash_scan_cli(args.get(i + 1).map(String::as_str).unwrap_or("frame.png"), &cfg);
@@ -367,6 +405,17 @@ fn main() -> Result<()> {
         test_mode = true;
     }
 
+    // for trying out what is sent, against a test inbox
+    if test_mode && std::env::var_os("LOOTLENS_INBOX").is_some() {
+        (cfg.share_reports, cfg.share_id) = (Some(true), "0".repeat(32));
+    }
+    let show = Arc::new(std::sync::OnceLock::<Arc<Shared>>::new());
+    let running = show.clone();
+    if !test_mode && !win::first_copy(move || if let Some(sh) = running.get() { sh.options_req.store(true, std::sync::atomic::Ordering::Release) }) {
+        log::info!("already running: its options are open now");
+        return Ok(());
+    }
+
     let prices = Arc::new(PriceBook::new(util::app_dir().join("cache"), &cfg.league));
     if !prices.refresh(cfg.price_refresh_minutes as f64 * 60.0, false) {
         log::error!("could not load prices from poe.ninja and no cache exists");
@@ -375,6 +424,7 @@ fn main() -> Result<()> {
 
     let (lookup_tx, lookup_rx) = crossbeam_channel::unbounded();
     let sh = Shared::new(cfg, prices, lookup_tx, test_mode);
+    let _ = show.set(sh.clone());
     {
         let s = sh.clone();
         std::thread::Builder::new().name("lookup".into()).spawn(move || trade::lookup_worker(s, lookup_rx))?;

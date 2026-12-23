@@ -23,7 +23,7 @@ Features advertised:
 
 **What the site leaves out:** how items are detected (OCR, memory, clipboard?), where prices come
 from, and whether it follows GGG's third-party policy. Admin rights plus a "no hotkey" hover price
-check suggest screen reading at the least. Memory reading can't be ruled out, and that would be a ban risk.
+check suggest screen reading.
 
 ## 2. Ways to detect a dropped item in PoE2
 
@@ -36,7 +36,7 @@ check suggest screen reading at the least. Memory reading can't be ruled out, an
 | **Screen capture + OCR of ground labels** | read-only and passive (the same class as Lailloken UI / Exiled Exchange screen reads); works with any loot filter; sees the drop the moment its label renders | OCR noise; can't see labels hidden by the filter | ✅ **MVP primary** |
 | **Ctrl+C clipboard (user presses it)** | exact item text with stack size; same model as Exiled Exchange 2 | needs a key press per item | ✅ **MVP secondary** (we only *read* the clipboard; we never send keys) |
 
-### Notes on the user's setup (from local config)
+### The PC it was built on
 - 2560×1440, `borderless_windowed_fullscreen=true`. A topmost overlay and GDI/DXGI capture both work.
 - Loot filter: **NeverSink 4-VERY STRICT** (online filter). Valuable currency gets a **solid
   colored label box** (red-on-white for S tier, black-on-orange for C tier, and so on), so OCR has to
@@ -104,7 +104,7 @@ check suggest screen reading at the least. Memory reading can't be ruled out, an
   heuristic flip a ground label to hover and back (white badge without the stack line). Tooltip lines must now be
   centred under the item name, the chat mask is wider, and a physical label can no longer split into a ground and a hover track.
 
-### Findings from the user's real stash / exchange snapshots (2026-12-21)
+### Findings from real stash / exchange snapshots (2026-12-21)
 - **poe.ninja prices are unreliable for thin items.** 52% of the 683 PoE2 exchange lines have < 10 div of traded volume
   (27% < 1 div). Example: Topotante's Soul Core of Dampening was 0.90 c (2.46 div volume, -37% over 7 days) while the
   in-game Currency Exchange showed 4 per chaos = 0.25 c. The `~` / "thin data" marking is the response; the exchange's own ratio
