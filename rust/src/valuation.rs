@@ -29,17 +29,18 @@ pub struct Payload {
     pub n_candidates: usize,
     pub hover: bool,
     pub lookup: Option<crate::trade::LookupCard>,
+    pub reach: Option<crate::edges::Reach>, // the box around the text: the label, or the tooltip under its title
 }
 
 impl Payload {
     pub fn lookup(card: crate::trade::LookupCard) -> Self {
         Self { name: card.title.clone(), label: card.title.clone(), qty: 1, kind: PayKind::Lookup, value_ex: None, max_ex: 0.0, each_ex: 0.0,
-               change: 0.0, thin: false, note: String::new(), candidates: vec![], n_candidates: 0, hover: true, lookup: Some(card) }
+               change: 0.0, thin: false, note: String::new(), candidates: vec![], n_candidates: 0, hover: true, lookup: Some(card), reach: None }
     }
 
     pub fn gold(qty: u32) -> Self {
         Self { name: "Gold".into(), label: "Gold".into(), qty, kind: PayKind::Gold, value_ex: None, max_ex: 0.0, each_ex: 0.0,
-               change: 0.0, thin: false, note: String::new(), candidates: vec![], n_candidates: 0, hover: false, lookup: None }
+               change: 0.0, thin: false, note: String::new(), candidates: vec![], n_candidates: 0, hover: false, lookup: None, reach: None }
     }
 }
 
@@ -62,7 +63,7 @@ pub fn value_label(prices: &PriceBook, name: &str, qty: u32, style: Style) -> Op
             Some(Payload {
                 name: e.name.clone(), label: format!("{} (unique)", e.name), qty: 1, kind: PayKind::UniqueBase,
                 value_ex: Some(lo), max_ex: hi, each_ex: lo, change: 0.0, thin: false, note: String::new(),
-                n_candidates: cands.len(), candidates: cands.into_iter().take(3).collect(), hover: false, lookup: None,
+                n_candidates: cands.len(), candidates: cands.into_iter().take(3).collect(), hover: false, lookup: None, reach: None,
             })
         }
         PKind::Unique if !uniqueish => None, // quest text / NPC names can collide with unique names
@@ -80,7 +81,7 @@ pub fn value_label(prices: &PriceBook, name: &str, qty: u32, style: Style) -> Op
                 name: e.name.clone(), label: e.name.clone(), qty,
                 kind: match kind { PKind::Currency => PayKind::Currency, PKind::Unique => PayKind::Unique, _ => PayKind::BaseItem },
                 value_ex: Some(each * qty as f64), max_ex: each * qty as f64, each_ex: each, change: e.change_7d,
-                thin, note, candidates: vec![], n_candidates: 0, hover: false, lookup: None,
+                thin, note, candidates: vec![], n_candidates: 0, hover: false, lookup: None, reach: None,
             })
         }
     }

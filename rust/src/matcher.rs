@@ -79,6 +79,13 @@ pub struct ItemMatcher {
     canon: Vec<(String, String, usize)>, // normalised, canonical, char length
 }
 
+/// The game prints item names in capitals, on labels and as titles of tooltips. Chat, quests and lists (the
+/// currency exchange, rewards of an expedition) use small letters: an item named there is not one you see.
+pub fn in_capitals(text: &str) -> bool {
+    let (up, low) = (text.chars().filter(|c| c.is_uppercase()).count(), text.chars().filter(|c| c.is_lowercase()).count());
+    up >= 5 * low
+}
+
 impl ItemMatcher {
     pub fn new(names: &[String], min_score: f64) -> Self {
         let mut seen: HashMap<String, String> = HashMap::new();

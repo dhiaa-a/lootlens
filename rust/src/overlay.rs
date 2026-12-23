@@ -22,36 +22,40 @@ use windows::core::w;
 
 use crate::config::{Config, Rates, fmt_threshold};
 use crate::draw::{Canvas, Color, Fonts, Icon, Rect};
+use crate::edges::Reach;
 use crate::follower::ShownItem;
 use crate::shared::Shared;
 use crate::smart::Confidence;
 use crate::smooth::{BadgeSmoother, SmoothInput};
+use crate::stash::{CellMark, PanelSummary};
 use crate::trade::LookupState;
 use crate::util::{now_s, unix_now};
 use crate::valuation::{PayKind, Payload};
 use crate::win::{self, Rect4};
 
-const GOLD: Color = Color::rgb(232, 184, 74);
-const WHITE: Color = Color::rgb(240, 236, 226);
-const DIM: Color = Color::rgb(165, 160, 150);
-const GREY: Color = Color::rgb(120, 120, 130);
-const UP: Color = Color::rgb(110, 210, 120);
-const DOWN: Color = Color::rgb(235, 95, 85);
-const WARN: Color = Color::rgb(240, 170, 70);
+// the game's own colours: tooltip borders, currency names, plain text, property names
+const BRONZE: Color = Color::rgb(112, 84, 48);
+const GOLD: Color = Color::rgb(214, 178, 104);
+const PALE: Color = Color::rgb(226, 214, 186);
+const TEXT: Color = Color::rgb(214, 206, 190);
+const DIM: Color = Color::rgb(158, 148, 128);
+const GREY: Color = Color::rgb(136, 132, 124);
+const UP: Color = Color::rgb(132, 176, 112);
+const DOWN: Color = Color::rgb(204, 100, 82);
+const WARN: Color = Color::rgb(208, 150, 78);
 
-fn tier_color(ex: f64, div_rate: f64) -> Color {
+/// One family of colours, brighter with the value, so that prices read as part of the game.
+fn value_color(ex: f64, div_rate: f64) -> Color {
     if div_rate > 0.0 && ex >= 10.0 * div_rate {
-        Color::rgb(255, 106, 61) // chase
+        Color::rgb(255, 128, 58)
     } else if div_rate > 0.0 && ex >= div_rate {
-        Color::rgb(242, 184, 75) // divine+
-    } else if ex >= 50.0 {
-        Color::rgb(183, 125, 255)
+        Color::rgb(255, 200, 92)
     } else if ex >= 10.0 {
-        Color::rgb(87, 169, 255)
+        Color::rgb(232, 200, 136)
     } else if ex >= 1.0 {
-        Color::rgb(232, 228, 218)
+        TEXT
     } else {
-        Color::rgb(138, 138, 138)
+        GREY
     }
 }
 
@@ -128,6 +132,16 @@ fn present(hwnd: HWND, s: &Surface, pos: (i32, i32)) {
 }
 
 // ----------------------------------------------------------------- drawing
+/// Part of a line: words in one style, the picture of a currency, or space.
+enum Bit {
+    Words(String, f32, Color),
+    Icon(&'static str, f32),
+    Space(f32),
+}
+
+/// A line, and whether a hairline separates it from the one above.
+type Row = (Vec<Bit>, bool);
+
 struct Painter<'a> {
     cv: Canvas<'a>,
     fonts: &'a mut Fonts,
@@ -135,345 +149,502 @@ struct Painter<'a> {
     sh: &'a Shared,
     cfg: &'a Config,
     rates: Rates,
+    k: f32, // screen height relative to 1440: the game scales its interface the same way
 }
 
-const F_MAIN: f32 = 15.5; // badge value
-const F_SMALL: f32 = 11.0;
-const F_TITLE: f32 = 13.0;
+// line heights at 1440p; the game's tooltips use 28 for text and 36 for titles
+const MAIN: f32 = 28.0;
+const SMALL: f32 = 22.0;
+const TINY: f32 = 20.0;
+const TITLE_GAP: f32 = 13.0; // from the top edge of a tooltip to its title, where the edge is not seen
 
-impl Painter<'_> {
-    fn width(&mut self, t: &str, size: f32, bold: bool) -> f32 {
-        self.fonts.measure(t, size, bold)
+fn words(t: impl Into<String>, px: f32, c: Color) -> Bit {
+    Bit::Words(t.into(), px, c)
+}
+
+impl<'a> Painter<'a> {
+    fn new(cv: Canvas<'a>, fonts: &'a mut Fonts, icons: &'a mut HashMap<String, Option<Icon>>, sh: &'a Shared, cfg: &'a Config) -> Self {
+        let k = cv.h as f32 / 1440.0;
+        Painter { cv, fonts, icons, sh, cfg, rates: sh.prices.rates(), k }
     }
-    fn line_h(&self, size: f32, bold: bool) -> f32 {
-        self.fonts.line(size, bold).1
-    }
-    fn icon(&mut self, key: &str) -> Option<&Icon> {
+
+    fn has_icon(&mut self, key: &str) -> bool {
         if !self.icons.contains_key(key) {
             let ic = self.sh.prices.icon_path(key).and_then(|p| Icon::load(&p));
             self.icons.insert(key.to_string(), ic);
         }
-        self.icons.get(key).and_then(|i| i.as_ref())
+        self.icons.get(key).is_some_and(|i| i.is_some())
     }
 
-    fn badge(&mut self, it: &ShownItem, pos: (f64, f64)) {
-        let Some(pay) = it.payload.as_deref() else { return };
-        if pay.kind == PayKind::Lookup {
-            return self.lookup_card(it, pos, pay);
-        }
-        let Some(value) = pay.value_ex else { return };
-        let unid = pay.kind == PayKind::UniqueBase;
-        let shown_ex = if unid { pay.max_ex } else { value };
-        let (mut num, unit) = self.sh.prices.format_parts(shown_ex, &self.cfg.display_unit);
-        if unid {
-            num = format!("≤ {num}");
-        } else if pay.thin {
-            num = format!("~{num}");
-        }
-        let sub = if unid {
-            let more = pay.n_candidates.saturating_sub(1);
-            Some(format!("{}{}", pay.candidates.first().map_or("", |c| c.0.as_str()), if more > 0 { format!(" +{more} more") } else { String::new() }))
-        } else if pay.qty > 1 {
-            let (en, eu) = self.sh.prices.format_parts(pay.each_ex, &self.cfg.display_unit);
-            Some(format!("{}×  ·  {en} {eu} each{}", pay.qty, if pay.thin { " · thin data" } else { "" }))
-        } else if pay.thin && !pay.note.is_empty() {
-            Some(pay.note.clone())
-        } else {
-            None
-        };
-        let trend = (pay.change.abs() >= 10.0).then(|| format!("{}{:.0}%", if pay.change > 0.0 { "▲" } else { "▼" }, pay.change.abs()));
-        let tier = tier_color(shown_ex, self.rates.exalted);
-        let hot = shown_ex >= self.cfg.highlight_ex;
+    fn fmt(&self, ex: f64) -> String {
+        self.sh.prices.format_ex(ex, &self.cfg.display_unit)
+    }
 
-        let has_icon = self.icon(match unit { "div" => "divine", "ex" => "exalted", _ => "chaos" }).is_some();
-        let (asc_m, h_m) = self.fonts.line(F_MAIN, true);
-        let h_s = self.line_h(F_SMALL, false);
-        let ih = asc_m * 0.95;
-        let w_num = self.width(&num, F_MAIN, true);
-        let w_unit = self.width(unit, F_SMALL, false);
-        let mut main_w = w_num + 4.0 + if has_icon { ih } else { w_unit };
-        if let Some(t) = &trend {
-            main_w += 6.0 + self.width(t, F_SMALL, false);
-        }
-        let sub_w = sub.as_ref().map_or(0.0, |t| self.width(t, F_SMALL, false));
-        let (pad_l, pad_r) = (10.0, 8.0);
-        let bw = main_w.max(sub_w) + pad_l + pad_r;
-        let bh = h_m + 6.0 + sub.as_ref().map_or(0.0, |_| h_s);
+    fn value_color(&self, ex: f64) -> Color {
+        value_color(ex, self.rates.exalted)
+    }
 
-        let gap = (14.0f32).max(it.h as f32 * 0.8);
-        let (lx, ly) = (pos.0 as f32, pos.1 as f32);
-        let mut x = lx + it.w as f32 + gap;
-        if x + bw > self.cv.w as f32 - 4.0 {
-            x = lx - bw - gap;
-        }
-        let y = ly + it.h as f32 / 2.0 - bh / 2.0;
-        let r = Rect::new(x, y, bw, bh);
-
-        self.cv.fill_rrect(r, 6.0, Color::rgba(16, 14, 11, 238));
-        self.cv.stroke_rrect(r, 6.0, if hot { 2.0 } else { 1.0 }, tier.with_alpha(if hot { 235 } else { 120 }));
-        self.cv.fill_rrect(Rect::new(r.x + 1.5, r.y + 5.0, 3.0, bh - 10.0), 1.0, tier);
-        if pay.hover {
-            self.cv.stroke_rrect(Rect::new(r.x + 3.0, r.y + 3.0, bw - 6.0, bh - 6.0), 4.0, 1.0, Color::rgba(255, 255, 255, 60));
-        }
-        let top = r.y + 3.0;
-        let mut cx = r.x + pad_l;
-        self.cv.text(self.fonts, cx, top, &num, F_MAIN, true, tier);
-        cx += w_num + 4.0;
-        let small_dy = top + (h_m - h_s) / 2.0 + 1.0;
+    /// An amount with the orb it is counted in, as the game's own trade windows show it.
+    fn money(&mut self, before: &str, ex: f64, px: f32) -> Vec<Bit> {
+        let (num, unit) = self.sh.prices.format_parts(ex, &self.cfg.display_unit);
         let key = match unit { "div" => "divine", "ex" => "exalted", _ => "chaos" };
-        if has_icon {
-            let icon_rect = Rect::new(cx, top + (h_m - ih) / 2.0, ih, ih);
-            let ic = self.icons.get(key).and_then(|i| i.as_ref()).unwrap();
-            self.cv.image(ic, icon_rect);
-            cx += ih;
-        } else {
-            self.cv.text(self.fonts, cx, small_dy, unit, F_SMALL, false, DIM);
-            cx += w_unit;
+        let c = self.value_color(ex);
+        let sign = if self.has_icon(key) { Bit::Icon(key, px) } else { words(unit, px * 0.8, GREY) };
+        vec![words(format!("{before}{num}"), px, c), Bit::Space(0.18 * px), sign]
+    }
+
+    /// "240 – 900 c", or both units if they differ.
+    fn range(&self, lo: f64, hi: f64) -> String {
+        let unit = &self.cfg.display_unit;
+        let ((a, ua), (b, ub)) = (self.sh.prices.format_parts(lo, unit), self.sh.prices.format_parts(hi, unit));
+        if ua == ub { format!("{a} \u{2013} {b} {ub}") } else { format!("{a} {ua} \u{2013} {b} {ub}") }
+    }
+
+    fn row_size(&mut self, row: &[Bit]) -> (f32, f32) {
+        let (mut w, mut h) = (0.0f32, 0.0f32);
+        for b in row {
+            match b {
+                Bit::Words(t, px, _) => {
+                    w += self.fonts.measure(t, px * self.k);
+                    h = h.max(px * self.k);
+                }
+                Bit::Icon(_, px) => w += px * self.k * 0.9,
+                Bit::Space(s) => w += s * self.k,
+            }
         }
-        if let Some(t) = trend {
-            self.cv.text(self.fonts, cx + 6.0, small_dy, &t, F_SMALL, false, if pay.change > 0.0 { UP } else { DOWN });
-        }
-        if let Some(t) = sub {
-            self.cv.text(self.fonts, r.x + pad_l, top + h_m, &t, F_SMALL, false, DIM);
+        (w, h)
+    }
+
+    /// Draw a line with every part on the same baseline.
+    fn draw_row(&mut self, x: f32, y: f32, row: &[Bit], on_world: bool) {
+        let big = row.iter().map(|b| if let Bit::Words(_, px, _) = b { px * self.k } else { 0.0 }).fold(0.0, f32::max);
+        let base = y + self.fonts.line(big).0;
+        let mut pen = x;
+        for b in row {
+            match b {
+                Bit::Words(t, px, c) => {
+                    let px = px * self.k;
+                    let top = base - self.fonts.line(px).0;
+                    pen += if on_world { self.cv.text_on_world(self.fonts, pen, top, t, px, *c) } else { self.cv.text(self.fonts, pen, top, t, px, *c) };
+                }
+                Bit::Icon(key, px) => {
+                    let side = px * self.k * 0.9;
+                    if let Some(ic) = self.icons.get(*key).and_then(|i| i.as_ref()) {
+                        self.cv.image(ic, Rect::new(pen, base - 0.29 * px * self.k - side / 2.0, side, side));
+                    }
+                    pen += side;
+                }
+                Bit::Space(s) => pen += s * self.k,
+            }
         }
     }
 
-    fn lookup_card(&mut self, it: &ShownItem, pos: (f64, f64), pay: &Payload) {
+    fn rows_size(&mut self, rows: &[Row]) -> (f32, f32) {
+        let (mut w, mut h) = (0.0f32, 0.0f32);
+        for (row, rule) in rows {
+            let s = self.row_size(row);
+            w = w.max(s.0);
+            h += s.1 + if *rule { 9.0 * self.k } else { 0.0 };
+        }
+        (w, h)
+    }
+
+    /// The game's tooltip look: near black, a bronze line, a dark gap, a second line. `open` leaves out the
+    /// bottom edge, for a plate that stands on a tooltip.
+    fn frame(&mut self, r: Rect, open: bool) {
+        self.cv.fill_rect(r, Color::rgba(4, 4, 4, 238));
+        for (inset, c) in [(0.0, BRONZE), (2.0, BRONZE.with_alpha(120))] {
+            let h = r.h - if open { inset } else { 2.0 * inset };
+            self.cv.outline(Rect::new(r.x + inset, r.y + inset, r.w - 2.0 * inset, h), c, open);
+        }
+    }
+
+    fn draw_rows(&mut self, r: Rect, pad: f32, rows: &[Row], centered: bool) {
+        let mut y = r.y + pad * 0.5;
+        for (row, rule) in rows {
+            if *rule {
+                self.cv.rule(r.x + pad, y + 4.0 * self.k, r.w - 2.0 * pad, BRONZE);
+                y += 9.0 * self.k;
+            }
+            let (w, h) = self.row_size(row);
+            self.draw_row(if centered { r.x + (r.w - w) / 2.0 } else { r.x + pad }, y, row, false);
+            y += h;
+        }
+    }
+
+    /// What the hovered item is worth, on a plate that stands on the item's own tooltip like a second
+    /// title bar.
+    fn plate(&mut self, it: &ShownItem, pos: (f64, f64), rows: Vec<Row>) {
+        let pad = 16.0 * self.k;
+        let (w, h) = self.rows_size(&rows);
+        let (w, h) = ((w + 2.0 * pad).round(), (h + pad).round());
+        let (x0, y0) = (pos.0 as f32, pos.1 as f32);
+        let side = 60.0 * self.k;
+        let to = panel_of(it).unwrap_or(Reach { l: side, r: side, t: TITLE_GAP * self.k, b: 0.0 });
+        let mut r = Rect::new(x0 + (it.w as f32 - w) / 2.0, y0 - to.t - h, w, h);
+        let mut open = true;
+        if r.y < 0.0 {
+            // no room above it: beside the title instead
+            let right = x0 + it.w as f32 + to.r + 4.0 * self.k;
+            r.x = if right + w < self.cv.w as f32 { right } else { x0 - to.l - 4.0 * self.k - w };
+            r.y = (y0 - to.t).max(0.0);
+            open = false;
+        }
+        r.x = r.x.clamp(0.0, (self.cv.w as f32 - w).max(0.0)).round();
+        r.y = r.y.round();
+        self.frame(r, open);
+        self.draw_rows(r, pad, &rows, true);
+    }
+
+    fn hover_price(&mut self, it: &ShownItem, pos: (f64, f64), pay: &Payload) {
+        let Some(value) = pay.value_ex else { return };
+        let mut rows: Vec<Row> = vec![];
+        if pay.kind == PayKind::UniqueBase {
+            rows.push((self.money("up to ", pay.max_ex, MAIN), false));
+            let more = pay.n_candidates.saturating_sub(1);
+            let name = pay.candidates.first().map_or("", |c| c.0.as_str());
+            rows.push((vec![words(format!("if it is {name}{}", if more > 0 { format!(", {more} more possible") } else { String::new() }), TINY, GREY)], false));
+        } else {
+            let mut row = self.money(if pay.thin { "~" } else { "" }, value, MAIN);
+            if pay.qty > 1 {
+                row.extend([Bit::Space(14.0), words(format!("{} each", self.fmt(pay.each_ex)), SMALL, GREY)]);
+            }
+            // what is worth next to nothing gets a number and no more
+            let matters = value >= 1.0;
+            if matters && pay.change.abs() >= 10.0 {
+                let up = pay.change > 0.0;
+                row.extend([Bit::Space(14.0), words(format!("{}{:.0}%", if up { "\u{25b2}" } else { "\u{25bc}" }, pay.change.abs()), TINY, if up { UP } else { DOWN })]);
+            }
+            rows.push((row, false));
+            if matters && pay.thin && !pay.note.is_empty() {
+                rows.push((vec![words(pay.note.clone(), TINY, GREY)], false));
+            }
+        }
+        self.plate(it, pos, rows);
+    }
+
+    /// What a label on the ground is worth: an extension of the label itself, same height, same lettering.
+    fn floor_tag(&mut self, it: &ShownItem, pos: (f64, f64), pay: &Payload, others: &[Rect]) {
+        let ex = pay.max_ex;
+        let (x0, y0, w0, h0) = (pos.0 as f32, pos.1 as f32, it.w as f32, it.h as f32);
+        // the label's own box, or a guess from its text where the edge is not seen
+        let guess = (h0 * 2.0).min(45.0 * self.k);
+        let to = panel_of(it).unwrap_or(Reach { l: 5.0 * self.k, r: 5.0 * self.k, t: (guess - h0) / 2.0, b: (guess - h0) / 2.0 });
+        let h = h0 + to.t + to.b;
+        let px = (h * 0.62 / self.k).clamp(18.0, 34.0);
+        let row = self.money(if pay.kind == PayKind::UniqueBase { "\u{2264}" } else { "" }, ex, px);
+        let (w, _) = self.row_size(&row);
+        let pad = 8.0 * self.k;
+        let w = w + 2.0 * pad;
+        // on the right, unless that would cover another label or leave the screen and the left would not
+        let (right, left) = (x0 + w0 + to.r + 1.0, x0 - to.l - 1.0 - w);
+        let free = |x: f32| x >= 0.0 && x + w <= self.cv.w as f32
+            && !others.iter().any(|o| x < o.x + o.w && o.x < x + w && y0 - to.t < o.y + o.h && o.y < y0 + h0 + to.b);
+        let x = if !free(right) && free(left) { left } else { right };
+        let r = Rect::new(x.round(), (y0 - to.t).round(), w.round(), h.round());
+        self.cv.fill_rect(r, Color::rgba(0, 0, 0, 215));
+        if self.rates.exalted > 0.0 && ex >= self.rates.exalted {
+            self.cv.outline(r, self.value_color(ex), false);
+        }
+        let base = self.fonts.line(px * self.k).0;
+        self.draw_row(r.x + pad, r.y + h / 2.0 + 0.29 * px * self.k - base, &row, false);
+    }
+
+    /// What similar gear is listed for. The tooltip below says what the item is, so this only says the
+    /// price, how sure it is, and what it was judged by.
+    fn gear_price(&mut self, it: &ShownItem, pos: (f64, f64), pay: &Payload) {
         let Some(card) = &pay.lookup else { return };
-        let prices = &self.sh.prices;
-        let fmt = |ex: f64| {
-            let (n, u) = prices.format_parts(ex, &self.cfg.display_unit);
-            format!("{n} {u}")
-        };
-        // (text, size, bold, colour, gap above)
-        let mut rows: Vec<(String, f32, bool, Color, f32)> = vec![(card.title.clone(), F_TITLE, true, GOLD, 0.0)];
+        let room = panel_of(it).map_or(520.0, |p| ((p.l + it.w as f32 + p.r) / self.k - 60.0).clamp(430.0, 640.0));
+        let one = |t: String, px: f32, c: Color| -> Row { (vec![words(t, px, c)], false) };
+        let mut rows: Vec<Row> = vec![];
         match &card.state {
             LookupState::Pending => {
-                let left = card.due - crate::util::unix_now();
-                let text = if left > 1.0 { format!("in line for the trade site, about {left:.0} s") } else { "looking up listings…".into() };
-                rows.push((text, F_SMALL, false, DIM, 3.0));
+                let left = card.due - unix_now();
+                rows.push(one(if left > 1.0 { format!("price in about {left:.0} s") } else { "looking for its price\u{2026}".into() }, SMALL, GREY));
             }
             LookupState::Usual => {
-                let ex = card.usual_ex.unwrap_or(0.0);
-                rows.push((format!("about {}", fmt(ex)), F_MAIN, true, tier_color(ex, self.rates.exalted), 3.0));
-                rows.push(("any copy (poe.ninja), ordinary rolls".into(), F_SMALL, false, WHITE, 1.0));
-                rows.extend(card.caution.iter().map(|c| (format!("⚠ {c}"), F_SMALL, false, WARN, 2.0)));
-                rows.push(("Ctrl+C: search for one like it".into(), F_SMALL, false, DIM, 1.0));
+                rows.push((self.money("about ", card.usual_ex.unwrap_or(0.0), MAIN), false));
+                rows.push(one("ordinary rolls \u{00b7} Ctrl+C to search for one like it".into(), TINY, GREY));
             }
-            LookupState::Failed(e) => rows.push((e.clone(), F_SMALL, false, DOWN, 3.0)),
-            LookupState::NoListings => {
-                rows.push(("no listings found".into(), F_SMALL, false, DIM, 3.0));
-                rows.extend(card.caution.iter().map(|c| (format!("⚠ {c}"), F_SMALL, false, WARN, 2.0)));
-            }
-            LookupState::Ready if card.smart.is_some() => {
-                let s = card.smart.as_ref().unwrap();
-                rows.push((format!("{} {}", if s.at_least { "at least" } else { "about" }, fmt(card.avg_ex)), F_MAIN, true, tier_color(card.avg_ex, self.rates.exalted), 3.0));
-                rows.push((format!("sells fast {}  ·  up to {}", fmt(card.low_ex), fmt(card.high_ex)), F_SMALL, false, WHITE, 1.0));
-                let (word, col) = match s.confidence {
-                    Confidence::High => ("good match", UP),
-                    Confidence::Medium => ("fair match", WHITE),
-                    Confidence::Low => ("rough guess", WARN),
-                };
-                rows.push((format!("{word}: {} of {} stats, {} listed", s.matched, s.of, card.total), F_SMALL, false, col, 1.0));
-                // what it was judged by, a few per line
-                let mut line = String::new();
-                for k in &s.keys {
-                    if !line.is_empty() && line.chars().count() + k.chars().count() > 44 {
-                        rows.push((std::mem::take(&mut line), F_SMALL, false, DIM, 1.0));
-                    }
-                    if !line.is_empty() {
-                        line += " · ";
-                    }
-                    line += k;
-                }
-                rows.push((line, F_SMALL, false, DIM, 1.0));
-                rows.extend(card.caution.iter().map(|c| (format!("⚠ {c}"), F_SMALL, false, WARN, 2.0)));
-            }
+            LookupState::Failed(e) => rows.push(one(e.clone(), SMALL, WARN)),
+            LookupState::NoListings => rows.push(one("nothing like it is listed".into(), SMALL, GREY)),
             LookupState::Ready => {
-                rows.push((format!("avg {}", fmt(card.avg_ex)), F_MAIN, true, tier_color(card.avg_ex, self.rates.exalted), 3.0));
-                rows.push((format!("low {}  ·  high {}", fmt(card.low_ex), fmt(card.high_ex)), F_SMALL, false, WHITE, 1.0));
-                let sampled = if card.sampled < card.total { format!(" (cheapest {})", card.sampled) } else { String::new() };
-                rows.push((format!("{} listings{sampled} · asking prices", card.total), F_SMALL, false, DIM, 1.0));
-                for c in &card.caution {
-                    rows.push((format!("⚠ {c}"), F_SMALL, false, WARN, 2.0));
+                let mut row = self.money(if card.smart.as_ref().is_some_and(|s| s.at_least) { "at least " } else { "about " }, card.avg_ex, MAIN);
+                if card.high_ex > card.low_ex * 1.02 {
+                    row.extend([Bit::Space(16.0), words(self.range(card.low_ex, card.high_ex), SMALL, GREY)]);
+                }
+                rows.push((row, false));
+                if let Some(s) = &card.smart {
+                    let (word, col) = match s.confidence {
+                        Confidence::High => ("good match", UP),
+                        Confidence::Medium => ("fair match", TEXT),
+                        Confidence::Low => ("rough guess", WARN),
+                    };
+                    let count = format!(" \u{00b7} {} of {} stats \u{00b7} {} listed", s.matched, s.of, card.total);
+                    rows.push((vec![words(word, TINY, col), words(count, TINY, GREY)], false));
+                    let line = self.fit(&s.keys, TINY, room);
+                    rows.push(one(line, TINY, GREY));
+                } else {
+                    rows.push(one(format!("{} listed \u{00b7} asking prices", card.total), TINY, GREY));
                 }
             }
         }
+        rows.extend(card.caution.iter().map(|c| one(c.clone(), TINY, WARN)));
         if let Some(u) = card.usual_ex.filter(|_| card.state != LookupState::Usual) {
-            rows.push((format!("any copy: {} (poe.ninja)", fmt(u)), F_SMALL, false, DIM, 2.0));
+            rows.push(one(format!("any copy of it: {}", self.fmt(u)), TINY, GREY));
         }
-        let mut w = 0.0f32;
-        let mut h = 10.0f32;
-        for (t, sz, b, _, gap) in &rows {
-            w = w.max(self.fonts.measure(t, *sz, *b));
-            h += self.fonts.line(*sz, *b).1 + gap;
-        }
-        w += 20.0;
-        let (lx, ly) = (pos.0 as f32, pos.1 as f32);
-        let mut x = lx + it.w as f32 + card.extra_r + 14.0;
-        if x + w > self.cv.w as f32 - 4.0 {
-            x = (lx - card.extra_l - w - 14.0).max(4.0);
-        }
-        let r = Rect::new(x, ly, w, h);
-        self.cv.fill_rrect(r, 7.0, Color::rgba(14, 12, 10, 244));
-        self.cv.stroke_rrect(r, 7.0, 1.5, GOLD.with_alpha(170));
-        let mut y = r.y + 5.0;
-        for (t, sz, b, c, gap) in rows {
-            y += gap;
-            self.cv.text(self.fonts, r.x + 10.0, y, &t, sz, b, c);
-            y += self.fonts.line(sz, b).1;
-        }
+        self.plate(it, pos, rows);
     }
 
-    fn hud(&mut self) {
-        let (sess, zone, status, clip) = {
-            let h = self.sh.hud.lock();
-            (h.session.clone(), h.zone.clone(), h.status.clone(), h.clip.clone())
-        };
-        let pr = &self.sh.prices;
-        let min_ex = self.cfg.min_show_ex(&self.rates);
-        let unit = &self.cfg.display_unit;
-        let mut lines: Vec<(String, Color, f32, bool)> = vec![
-            ("LootLens".into(), GOLD, 15.0, true),
-            (format!("{} · 1 div = {:.0} ex", pr.league(), self.rates.exalted), DIM, 13.0, false),
-        ];
+    /// As many of `parts` as fit in `room`, and how many more there are.
+    fn fit(&mut self, parts: &[String], px: f32, room: f32) -> String {
+        let mut line = String::new();
+        for (i, p) in parts.iter().enumerate() {
+            let next = if i == 0 { p.clone() } else { format!("{line} \u{00b7} {p}") };
+            if i > 0 && self.fonts.measure(&next, px * self.k) > room * self.k {
+                return format!("{line} +{}", parts.len() - i);
+            }
+            line = next;
+        }
+        line
+    }
+
+    /// One quiet line above the experience bar, and for a few seconds what just happened.
+    fn status_line(&mut self, notes: bool) {
         let now = unix_now();
-        let (live, v1, v2) = {
-            let z = self.sh.zones.lock();
-            (z.live(now), z.value_last(3600.0, now), z.value_last(7200.0, now))
+        let (feed, clip, status) = {
+            let h = self.sh.hud.lock();
+            (h.session.feed.iter().take(3).cloned().collect::<Vec<_>>(), h.clip.clone(), h.status.clone())
         };
         let (m1, m2) = {
             let e = self.sh.earnings.lock();
             (e.window(3600.0, now).net_ex(), e.window(7200.0, now).net_ex())
         };
-        let col = |v: f64| if v > 0.0 { UP } else if v < 0.0 { DOWN } else { DIM };
-        lines.push((format!("Made  {} in 1 h", pr.format_signed(m1, unit)), col(m1), 17.0, true));
-        lines.push((format!("Made  {} in 2 h", pr.format_signed(m2, unit)), col(m2), 14.0, true));
-        if let Some(run) = live {
-            lines.push((format!("Map  {} · {} · {} ({}/h)", run.zone, crate::zones::fmt_duration(run.seconds()),
-                                pr.format_ex(run.value_ex, unit), pr.format_ex(run.per_hour(), unit)), DIM, 13.0, false));
-        } else if let Some(z) = zone {
-            lines.push((format!("Zone: {z}"), DIM, 13.0, false));
-        }
-        lines.push((format!("Seen on the ground  1 h {} · 2 h {}", pr.format_ex(v1, unit), pr.format_ex(v2, unit)), DIM, 13.0, false));
-        lines.push((format!("Drops {}   Gold {}", sess.drops, sess.gold), DIM, 13.0, false));
-        for ev in sess.feed.iter().filter(|e| e.name != "Gold" && e.value_ex.unwrap_or(0.0) >= min_ex).take(7) {
-            let val = ev.value_ex.map_or("?".into(), |v| pr.format_ex(v, unit));
-            let hot = ev.value_ex.is_some_and(|v| v >= self.cfg.highlight_ex);
-            let qty = if ev.qty > 1 { format!("{}× ", ev.qty) } else { String::new() };
-            lines.push((format!("  {qty}{}  {val}", ev.name), if hot { GOLD } else { DIM }, 13.0, false));
-        }
-        if let Some((t, _)) = clip.filter(|c| unix_now() - c.1 < 12.0) {
-            lines.push((format!("Ctrl+C: {t}"), GOLD, 13.0, false));
-        }
-        let age = if pr.updated_at() > 0.0 { (unix_now() - pr.updated_at()) / 60.0 } else { 0.0 };
-        lines.push((format!("{status} · prices {age:.0}m old"), GREY, 13.0, false));
-        lines.push((format!("Showing {} · in {}", fmt_threshold(self.cfg.min_show_value, &self.cfg.min_show_unit), unit), DIM, 13.0, false));
-        lines.push(("Ctrl+Alt+  U unit · M min · [ ] lead · K lookup · O options · L hide".into(), GREY, 13.0, false));
-
-        let mut w = 0.0f32;
-        let mut h = 12.0f32;
-        for (t, _, sz, b) in &lines {
-            w = w.max(self.fonts.measure(t, *sz, *b));
-            h += self.fonts.line(*sz, *b).1 + 1.0;
-        }
-        let r = Rect::new(self.cv.w as f32 * self.cfg.hud_x, self.cv.h as f32 * self.cfg.hud_y, w + 20.0, h);
-        self.cv.fill_rrect(r, 6.0, Color::rgba(10, 10, 14, 185));
-        self.cv.stroke_rrect(r, 6.0, 1.0, GOLD.with_alpha(120));
-        let mut y = r.y + 6.0;
-        for (t, c, sz, b) in lines {
-            self.cv.text(self.fonts, r.x + 10.0, y, &t, sz, b, c);
-            y += self.fonts.line(sz, b).1 + 1.0;
-        }
-    }
-
-    /// A glowing border around every cell worth at least `thr` exalted (whole stack).
-    fn stash_borders(&mut self, marks: &[crate::stash::CellMark], thr: f64) {
-        for m in marks.iter().filter(|m| m.value_ex >= thr) {
-            let c = tier_color(m.value_ex, self.rates.exalted);
-            let r = Rect::new(m.x + 1.5, m.y + 1.5, m.size - 3.0, m.size - 3.0);
-            self.cv.stroke_rrect(r, 5.0, 6.0, c.with_alpha(55)); // soft glow
-            self.cv.stroke_rrect(r, 5.0, 2.5, c);
-        }
-    }
-
-    /// What the open stash tab is worth, beside the grid (the HUD is hidden while the stash is open).
-    fn wealth_panel(&mut self, sum: &crate::stash::PanelSummary, marks: &[crate::stash::CellMark]) {
-        let pr = &self.sh.prices;
-        let (div, chaos) = pr.format_div_chaos(sum.total_ex);
-        let easy: f64 = marks.iter().filter(|m| m.panel == 0 && pr.sells_easily(&m.name, m.value_ex)).map(|m| m.value_ex).sum();
-        let unit = self.cfg.display_unit.clone();
-        let fmt = |ex: f64| pr.format_ex(ex, &unit);
-        let floor = if sum.lower_bound() { "\u{2265} " } else { "" };
-        let mut lines: Vec<(String, Color, f32, bool)> = vec![
-            ("If you sell this whole tab".into(), GOLD, 15.0, true),
-            (format!("{floor}{div}   \u{00b7}   {floor}{chaos}"), WHITE, 22.0, true),
-        ];
-        if sum.total_ex > 0.0 {
-            let pct = 100.0 * easy / sum.total_ex;
-            let slow = sum.total_ex - easy;
-            lines.push(if pct >= 99.5 { ("everything in it trades a lot: easy to sell".into(), UP, 13.0, false) } else {
-                (format!("{pct:.0}% sells easily \u{00b7} {} in items that trade little", fmt(slow)), if pct < 60.0 { WARN } else { DIM }, 13.0, false)
-            });
-        }
-        if sum.max_ex > sum.total_ex * 1.05 && sum.total_ex > 0.0 {
-            lines.push((format!("up to {} if look-alike items are the pricier ones", fmt(sum.max_ex)), DIM, 12.0, false));
-        }
-        lines.push((format!("{} items priced \u{00b7} {} cells not priced", sum.priced, sum.unpriced), DIM, 13.0, false));
-        if sum.unidentified > 0 {
-            lines.push((format!("{} stacks not identified (not counted)", sum.unidentified), WARN, 13.0, false));
-        }
-        if sum.unreadable > 0 {
-            lines.push((format!("{} stack sizes unreadable (counted as 1)", sum.unreadable), WARN, 13.0, false));
-        }
-        for (name, qty, v) in &sum.top {
-            let q = if *qty > 1 { format!("{qty}\u{00d7} ") } else { String::new() };
-            lines.push((format!("  {q}{name}  {}", fmt(*v)), if *v >= self.cfg.highlight_ex { GOLD } else { DIM }, 13.0, false));
-        }
-        {
-            let w = self.sh.wealth.lock();
-            let t = w.totals();
-            if t.tabs > 0 {
-                lines.push((String::new(), DIM, 6.0, false));
-                lines.push((format!("{} tab{} seen \u{00b7} {}  \u{00b7}  inventory {}", t.tabs, if t.tabs == 1 { "" } else { "s" }, fmt(t.stash_ex), fmt(t.inventory_ex)), DIM, 13.0, false));
-                if t.change_ex.abs() >= 0.5 {
-                    let up = t.change_ex > 0.0;
-                    lines.push((format!("{} {} since your last visit", if up { "\u{25b2}" } else { "\u{25bc}" }, fmt(t.change_ex.abs())), if up { UP } else { DOWN }, 13.0, false));
-                }
+        let map = self.sh.zones.lock().live(now).map_or(0.0, |r| r.value_ex);
+        let mut row: Vec<Bit> = vec![];
+        for (label, v, signed) in [("1 hour ", m1, true), ("2 hours ", m2, true), ("this map ", map, false)] {
+            if v.abs() < 0.05 || (label == "2 hours " && (m2 - m1).abs() < 0.05) {
+                continue;
             }
+            if !row.is_empty() {
+                row.push(Bit::Space(26.0));
+            }
+            let t = if signed { self.sh.prices.format_signed(v, &self.cfg.display_unit) } else { self.fmt(v) };
+            row.extend([words(label, SMALL, DIM), words(t, SMALL, if v < 0.0 { DOWN } else { TEXT })]);
         }
-        let mut w = 0.0f32;
-        let mut h = 12.0f32;
-        for (t, _, sz, b) in &lines {
-            w = w.max(self.fonts.measure(t, *sz, *b));
-            h += self.fonts.line(*sz, *b).1 + 1.0;
+        let mut y = self.cv.h as f32 - 48.0 * self.k;
+        self.on_world(y, &row, 1.0);
+        // notes stack up above it
+        let mut notice = |p: &mut Self, row: &[Bit], age: f64, lasts: f64| {
+            y -= (SMALL + 6.0) * p.k;
+            p.on_world(y, row, ((lasts - age) / 0.8).clamp(0.0, 1.0) as f32);
+        };
+        let age = (now - self.sh.prices.updated_at()) / 3600.0;
+        let trouble = ["OCR unavailable", "no frames"].iter().any(|t| status.starts_with(t));
+        if trouble {
+            notice(self, &[words(status, SMALL, WARN)], 0.0, 1.0);
+        } else if self.sh.prices.updated_at() > 0.0 && age > 6.0 {
+            notice(self, &[words(format!("prices are {age:.0} hours old"), SMALL, WARN)], 0.0, 1.0);
         }
-        let [stash, _] = crate::stash::layout(self.cv.w as i32, self.cv.h as i32);
-        let s = stash.cell / 70.0;
-        let r = Rect::new(stash.x + stash.cols as f32 * stash.cell + 24.0 * s, stash.y, w + 20.0, h);
-        self.cv.fill_rrect(r, 6.0, Color::rgba(10, 10, 14, 228));
-        self.cv.stroke_rrect(r, 6.0, 1.0, GOLD.with_alpha(120));
-        let mut y = r.y + 6.0;
-        for (t, c, sz, b) in lines {
-            self.cv.text(self.fonts, r.x + 10.0, y, &t, sz, b, c);
-            y += self.fonts.line(sz, b).1 + 1.0;
+        if let Some((t, at)) = clip.filter(|c| notes && now - c.1 < 12.0) {
+            notice(self, &[words(t, SMALL, TEXT)], now - at, 12.0);
+        }
+        let from = floor_from(self.cfg, &self.rates);
+        for e in feed.iter().filter(|e| e.name != "Gold" && now - e.at < 6.0 && e.value_ex.unwrap_or(0.0) >= from) {
+            let ex = e.value_ex.unwrap_or(0.0);
+            let mut row = vec![words(format!("{}{}", if e.qty > 1 { format!("{}\u{00d7} ", e.qty) } else { String::new() }, e.name), SMALL, TEXT), Bit::Space(10.0)];
+            row.extend(self.money("", ex, SMALL));
+            notice(self, &row, now - e.at, 6.0);
         }
     }
 
-    fn toast(&mut self) {
-        let Some((text, at)) = self.sh.hud.lock().toast.clone() else { return };
-        let age = unix_now() - at;
-        if age > 2.0 {
+    /// Text in the middle of the screen without a box.
+    fn on_world(&mut self, y: f32, row: &[Bit], alpha: f32) {
+        let (w, h) = self.row_size(row);
+        if row.is_empty() {
             return;
         }
-        let a = if age < 1.5 { 1.0 } else { (1.0 - (age - 1.5) / 0.5).max(0.0) } as f32;
-        let w = self.width(&text, 21.0, true) + 48.0;
-        let h = self.line_h(21.0, true) + 20.0;
-        let r = Rect::new((self.cv.w as f32 - w) / 2.0, self.cv.h as f32 * 0.14, w, h);
-        self.cv.fill_rrect(r, 10.0, Color::rgba(12, 10, 8, 225).scale_alpha(a));
-        self.cv.stroke_rrect(r, 10.0, 1.5, Color::rgba(242, 184, 75, 200).scale_alpha(a));
-        self.cv.text(self.fonts, r.x + 24.0, r.y + 10.0, &text, 21.0, true, Color::rgb(255, 255, 255).scale_alpha(a));
+        let before = std::mem::replace(&mut self.cv.alpha, alpha);
+        let wide = w + 160.0 * self.k;
+        self.cv.shade(Rect::new((self.cv.w as f32 - wide) / 2.0, y, wide, h), Color::rgba(0, 0, 0, 150));
+        self.draw_row((self.cv.w as f32 - w) / 2.0, y, row, true);
+        self.cv.alpha = before;
     }
+
+    /// A thin frame inside every cell worth at least `thr` exalted (whole stack), with a faint glow inwards.
+    fn stash_borders(&mut self, marks: &[CellMark], thr: f64) {
+        for m in marks.iter().filter(|m| m.value_ex >= thr) {
+            let c = self.value_color(m.value_ex.max(10.0));
+            for i in 0..7 {
+                let d = 2.0 + i as f32;
+                self.cv.outline(Rect::new(m.x + d, m.y + d, m.size - 2.0 * d, m.size - 2.0 * d), c.with_alpha(if i == 0 { 230 } else { 78 - 12 * i }), false);
+            }
+        }
+    }
+
+    /// What the open tab is worth, on the empty strip below its cells: part of the stash, nothing covered.
+    fn tab_value(&mut self, sum: &PanelSummary, marks: &[CellMark]) {
+        if sum.priced == 0 {
+            return;
+        }
+        let pr = &self.sh.prices;
+        let (div, chaos) = pr.format_div_chaos(sum.total_ex);
+        let floor = if sum.lower_bound() { "at least " } else { "" };
+        let first = vec![words(format!("{floor}{div}"), MAIN, GOLD), Bit::Space(20.0), words(chaos, MAIN, TEXT)];
+        let mut parts = vec![];
+        if sum.total_ex > 0.0 {
+            let easy: f64 = marks.iter().filter(|m| m.panel == 0 && pr.sells_easily(&m.name, m.value_ex)).map(|m| m.value_ex).sum();
+            parts.push(format!("{:.0}% sells easily", (100.0 * easy / sum.total_ex).min(100.0)));
+        }
+        if sum.unidentified > 0 {
+            parts.push(format!("{} not recognised", sum.unidentified));
+        }
+        if sum.unreadable > 0 {
+            parts.push(format!("{} stack sizes unread", sum.unreadable));
+        }
+        let t = self.sh.wealth.lock().totals();
+        if t.tabs > 1 {
+            parts.push(format!("all {} tabs {}", t.tabs, self.fmt(t.stash_ex)));
+        }
+        let [stash, _] = crate::stash::layout(self.cv.w as i32, self.cv.h as i32);
+        let mid = stash.x + stash.cols as f32 * stash.cell / 2.0;
+        let mut y = stash.y + stash.rows as f32 * stash.cell + 14.0 * self.k;
+        for row in [first, vec![words(parts.join(" \u{00b7} "), SMALL, DIM)]] {
+            let (w, h) = self.row_size(&row);
+            self.draw_row(mid - w / 2.0, y, &row, false);
+            y += h + 2.0 * self.k;
+        }
+    }
+
+    /// Everything else, only while asked for (Ctrl+Alt+I): about the open stash tab, or about the session.
+    fn details(&mut self, stash: &StashView) {
+        let one = |t: String, c: Color| -> Row { (vec![words(t, SMALL, c)], false) };
+        let ruled = |t: String, c: Color| -> Row { (vec![words(t, SMALL, c)], true) };
+        let now = unix_now();
+        let unit = self.cfg.display_unit.clone();
+        let pr = &self.sh.prices;
+        let signed = |v: f64| pr.format_signed(v, &unit);
+        let sign_col = |v: f64| if v < 0.0 { DOWN } else { TEXT };
+        let count = |q: i64| if q > 1 { format!("{q}\u{00d7} ") } else { String::new() };
+        let mut rows: Vec<Row> = vec![];
+        let [grid, _] = crate::stash::layout(self.cv.w as i32, self.cv.h as i32);
+        let at = if let Some(sum) = stash.sum.as_ref().filter(|_| stash.open) {
+            rows.push((vec![words("This stash tab", MAIN, GOLD)], false));
+            for (i, (name, qty, v)) in sum.top.iter().enumerate() {
+                rows.push((vec![words(format!("{}{name}  ", count(*qty as i64)), SMALL, TEXT), words(self.fmt(*v), SMALL, self.value_color(*v))], i == 0));
+            }
+            rows.push(ruled(format!("{} items priced, {} not", sum.priced, sum.unpriced), DIM));
+            if sum.max_ex > sum.total_ex * 1.05 {
+                rows.push(one(format!("up to {} if look-alikes are the dearer ones", self.fmt(sum.max_ex)), DIM));
+            }
+            let t = self.sh.wealth.lock().totals();
+            rows.push(ruled(format!("{} tabs seen: {}", t.tabs, self.fmt(t.stash_ex)), TEXT));
+            rows.push(one(format!("Inventory: {}", self.fmt(t.inventory_ex)), TEXT));
+            if t.change_ex.abs() >= 0.5 {
+                rows.push(one(format!("{} since your last visit", signed(t.change_ex)), sign_col(t.change_ex)));
+            }
+            (grid.x + grid.cols as f32 * grid.cell + 24.0 * self.k, grid.y)
+        } else {
+            let (sess, status) = {
+                let h = self.sh.hud.lock();
+                (h.session.clone(), h.status.clone())
+            };
+            let (live, v1, v2) = {
+                let z = self.sh.zones.lock();
+                (z.live(now), z.value_last(3600.0, now), z.value_last(7200.0, now))
+            };
+            let (m1, m2) = {
+                let e = self.sh.earnings.lock();
+                (e.window(3600.0, now).net_ex(), e.window(7200.0, now).net_ex())
+            };
+            rows.push((vec![words("What you made", MAIN, GOLD)], false));
+            rows.push((vec![words("1 hour  ", SMALL, DIM), words(signed(m1), SMALL, sign_col(m1)), Bit::Space(26.0), words("2 hours  ", SMALL, DIM), words(signed(m2), SMALL, sign_col(m2))], true));
+            rows.push(ruled(format!("Seen on the ground: {} in 1 hour, {} in 2", self.fmt(v1), self.fmt(v2)), TEXT));
+            if let Some(run) = live {
+                rows.push(one(format!("{}: {} in {}, {} per hour", run.zone, self.fmt(run.value_ex), crate::zones::fmt_duration(run.seconds()), self.fmt(run.per_hour())), TEXT));
+            }
+            rows.push(one(format!("{} drops, {} gold", sess.drops, sess.gold), DIM));
+            let min_ex = self.cfg.min_show_ex(&self.rates);
+            for (i, e) in sess.feed.iter().filter(|e| e.name != "Gold" && e.value_ex.unwrap_or(0.0) >= min_ex).take(8).enumerate() {
+                let v = e.value_ex.unwrap_or(0.0);
+                rows.push((vec![words(format!("{}{}  ", count(e.qty as i64), e.name), SMALL, TEXT), words(self.fmt(v), SMALL, self.value_color(v))], i == 0));
+            }
+            let age = if pr.updated_at() > 0.0 { (now - pr.updated_at()) / 60.0 } else { 0.0 };
+            rows.push(ruled(format!("{} \u{00b7} 1 divine = {:.0} exalted \u{00b7} prices {age:.0} min old", pr.league(), self.rates.exalted), DIM));
+            let recording = if status.contains("recording") { " \u{00b7} saving screens for checks" } else { "" };
+            rows.push(one(format!("Pricing {} in {unit}{recording}", fmt_threshold(self.cfg.min_show_value, &self.cfg.min_show_unit)), DIM));
+            rows.push(one("Ctrl+Alt:  I close \u{00b7} U currency \u{00b7} M minimum \u{00b7} K gear prices \u{00b7} O options \u{00b7} L hide".into(), GREY));
+            (30.0 * self.k, 330.0 * self.k)
+        };
+        let pad = 18.0 * self.k;
+        let (w, h) = self.rows_size(&rows);
+        let r = Rect::new(at.0.round(), at.1.round(), (w + 2.0 * pad).round(), (h + pad * 1.2).round());
+        self.frame(r, false);
+        self.draw_rows(r, pad, &rows, false);
+    }
+
+    /// A short confirmation near the top, like the name of an area you enter.
+    fn toast(&mut self) {
+        let Some((text, at)) = self.sh.hud.lock().toast.clone() else { return };
+        let (age, lasts) = (unix_now() - at, 1.6 + text.chars().count() as f64 / 24.0);
+        if age < lasts {
+            let a = (age / 0.15).min((lasts - age) / 0.5).clamp(0.0, 1.0) as f32;
+            self.on_world(self.cv.h as f32 * 0.15, &[words(text, 32.0, PALE)], a);
+        }
+    }
+}
+
+/// The box around the text we follow, if its edges were seen.
+fn panel_of(it: &ShownItem) -> Option<Reach> {
+    it.payload.as_ref().and_then(|p| p.reach)
+}
+
+/// Items on the ground get a tag from the value that is also worth a sound.
+fn floor_from(cfg: &Config, rates: &Rates) -> f64 {
+    cfg.alert_ex.max(cfg.min_show_ex(rates))
+}
+
+/// What the stash scanner last saw.
+#[derive(Default)]
+struct StashView {
+    marks: Vec<CellMark>,
+    open: bool,
+    sum: Option<PanelSummary>,
+}
+
+/// The whole overlay for one moment: `items` with where they are drawn and how far they have faded in.
+fn compose(p: &mut Painter, items: &[(&ShownItem, (f64, f64), f32)], stash: &StashView, details: bool) {
+    let (cfg, min_ex) = (p.cfg, p.cfg.min_show_ex(&p.rates));
+    p.stash_borders(&stash.marks, cfg.highlight_ex.max(min_ex));
+    if let Some(sum) = stash.sum.as_ref().filter(|_| stash.open) {
+        p.tab_value(sum, &stash.marks);
+    }
+    let mut gear = false;
+    let labels: Vec<(u64, Rect)> = items.iter().filter(|i| !i.0.hover).map(|(it, pos, _)| (it.id, Rect::new(pos.0 as f32, pos.1 as f32, it.w as f32, it.h as f32))).collect();
+    // labels first, so that a hovered item's price is never covered
+    for hover in [false, true] {
+        for (it, pos, fade) in items.iter().filter(|i| i.0.hover == hover) {
+            let Some(pay) = it.payload.as_deref() else { continue };
+            p.cv.alpha = *fade;
+            if pay.kind == PayKind::Lookup {
+                gear = true;
+                p.gear_price(it, *pos, pay);
+            } else if pay.kind == PayKind::Gold || pay.value_ex.is_none() || pay.max_ex < min_ex {
+                continue;
+            } else if hover && cfg.show_hover_badges {
+                p.hover_price(it, *pos, pay);
+            } else if !hover && cfg.show_ground_badges && pay.max_ex >= floor_from(cfg, &p.rates) {
+                let others: Vec<Rect> = labels.iter().filter(|l| l.0 != it.id).map(|l| l.1).collect();
+                p.floor_tag(it, *pos, pay, &others);
+            }
+        }
+    }
+    p.cv.alpha = 1.0;
+    p.status_line(!gear);
+    if details {
+        p.details(stash);
+    }
+    p.toast();
 }
 
 /// Debug aid: write the overlay's pixels (straight alpha) so tests can composite it over a capture
@@ -491,104 +662,96 @@ fn dump_surface(s: &mut Surface, path: &std::path::Path) {
     }
 }
 
-/// Draw every badge / card variant onto a PNG (design check without the game).
-/// Draw the stash borders and value panel exactly as the overlay would, over a captured frame.
-pub fn render_stash_preview(sh: &Shared, bgra: &[u8], w: i32, h: i32, scan: &crate::stash::FrameScan, out: &std::path::Path) {
-    let mut fonts = Fonts::load();
-    let mut icons: HashMap<String, Option<Icon>> = HashMap::new();
+/// Draw the overlay onto a saved screenshot, exactly as it would appear in the game.
+pub fn render_preview(sh: &Shared, bgra: &[u8], w: i32, h: i32, items: &[ShownItem], scan: Option<&crate::stash::FrameScan>, details: bool, out: &std::path::Path) {
+    let (mut fonts, mut icons) = (Fonts::load(), HashMap::new());
     let cfg = sh.cfg.read().clone();
-    let rates = sh.prices.rates();
     let mut px = vec![0u32; (w * h) as usize];
-    let mut p = Painter { cv: Canvas { w, h, px: &mut px }, fonts: &mut fonts, icons: &mut icons, sh, cfg: &cfg, rates };
-    p.stash_borders(&scan.marks, cfg.highlight_ex.max(cfg.min_show_ex(&rates)));
-    if let Some(sum) = &scan.panels[0] {
-        p.wealth_panel(sum, &scan.marks);
+    let stash = scan.map(|s| StashView { marks: s.marks.clone(), open: s.panels[0].is_some(), sum: s.panels[0].clone() }).unwrap_or_default();
+    let items: Vec<_> = items.iter().map(|i| (i, (i.x, i.y), 1.0)).collect();
+    let mut p = Painter::new(Canvas { w, h, px: &mut px, alpha: 1.0 }, &mut fonts, &mut icons, sh, &cfg);
+    compose(&mut p, &items, &stash, details);
+    // again with everything loaded: this is what each frame costs in the game
+    let t = std::time::Instant::now();
+    for _ in 0..20 {
+        p.cv.clear();
+        compose(&mut p, &items, &stash, details);
     }
+    log::info!("one frame takes {:.2} ms", t.elapsed().as_secs_f64() * 50.0);
     drop(p);
-    let mut raw = Vec::with_capacity((w * h * 4) as usize);
+    save_over(&px, w, h, |i| [bgra[i * 4 + 2], bgra[i * 4 + 1], bgra[i * 4]], out);
+}
+
+fn save_over(px: &[u32], w: i32, h: i32, ground: impl Fn(usize) -> [u8; 3], out: &std::path::Path) {
+    let mut raw = Vec::with_capacity(px.len() * 3);
     for (i, &q) in px.iter().enumerate() {
-        let a = q >> 24;
+        let (a, g) = (q >> 24, ground(i));
         let ch = |c: u32, g: u8| (c + g as u32 * (255 - a) / 255).min(255) as u8;
-        raw.extend_from_slice(&[ch((q >> 16) & 255, bgra[i * 4 + 2]), ch((q >> 8) & 255, bgra[i * 4 + 1]), ch(q & 255, bgra[i * 4]), 255]);
+        raw.extend_from_slice(&[ch((q >> 16) & 255, g[0]), ch((q >> 8) & 255, g[1]), ch(q & 255, g[2])]);
     }
-    if let Some(img) = image::RgbaImage::from_raw(w as u32, h as u32, raw) {
+    if let Some(img) = image::RgbImage::from_raw(w as u32, h as u32, raw) {
         let _ = img.save(out);
     }
 }
 
+/// Draw every kind of price onto one picture (design check without the game).
 pub fn render_samples(sh: &Shared, out: &std::path::Path) {
     use crate::style::Style;
     use crate::trade::LookupCard;
     use crate::valuation::value_label;
-    let (w, h) = (1180i32, 760i32);
-    let mut fonts = Fonts::load();
-    let mut icons: HashMap<String, Option<Icon>> = HashMap::new();
+    let (w, h) = (2560i32, 1440i32);
+    let (mut fonts, mut icons) = (Fonts::load(), HashMap::new());
     let cfg = sh.cfg.read().clone();
-    let rates = sh.prices.rates();
     let mut px = vec![0u32; (w * h) as usize];
-    let mut p = Painter { cv: Canvas { w, h, px: &mut px }, fonts: &mut fonts, icons: &mut icons, sh, cfg: &cfg, rates };
-    // mock ground labels so the badges have something to sit beside
-    let item = |id: u64, x: f64, y: f64, w: f64, pay: Option<Payload>, hover: bool| ShownItem { id, x, y, w, h: 28.0, hover, payload: pay.map(Arc::new) };
-    let mut samples: Vec<(ShownItem, String)> = vec![];
-    let mut add = |name: &str, qty: u32, style: Style, x: f64, y: f64, w: f64, hover: bool, id: u64| {
-        if let Some(mut pay) = value_label(&sh.prices, name, qty, style) {
+    let mut p = Painter::new(Canvas { w, h, px: &mut px, alpha: 1.0 }, &mut fonts, &mut icons, sh, &cfg);
+    let mut n = 0;
+    for (i, (name, qty, style)) in [("Divine Orb", 1, Style::STier), ("Chaos Orb", 3, Style::Other), ("Orb of Annulment", 1, Style::Other), ("Exalted Orb", 1, Style::Other),
+        ("Vaal Orb", 4, Style::Other), ("Silk Robe", 1, Style::Unique), ("Temporalis", 1, Style::Unique), ("Omen of the Sovereign", 1, Style::Other)].into_iter().enumerate() {
+        let Some(mut pay) = value_label(&sh.prices, name, qty, style) else { continue };
+        for hover in [false, true] {
             pay.hover = hover;
-            samples.push((item(id, x, y, w, Some(pay), hover), name.to_string()));
+            let tw = p.fonts.measure(name, if hover { 36.0 } else { 28.0 });
+            let (x, y) = (60.0 + 620.0 * (i % 4) as f32, 50.0 + 230.0 * (i / 4) as f32 + if hover { 120.0 } else { 0.0 });
+            let cap = if hover { 21.0 } else { 17.0 };
+            if hover {
+                p.frame(Rect::new(x - 60.0, y - 12.0, tw + 120.0, 44.0), false);
+            } else {
+                p.cv.fill_rect(Rect::new(x - 12.0, y - 5.0, tw + 24.0, 27.0), Color::rgba(0, 0, 0, 215));
+            }
+            let px = if hover { 36.0 } else { 28.0 };
+            let base = p.fonts.line(px).0;
+            p.cv.text(p.fonts, x, y + cap - base, name, px, Color::rgb(170, 158, 130));
+            n += 1;
+            let it = ShownItem { id: n, x: x as f64, y: y as f64, w: tw as f64, h: cap as f64, hover, payload: None };
+            if hover { p.hover_price(&it, (it.x, it.y), &pay) } else { p.floor_tag(&it, (it.x, it.y), &pay, &[]) }
         }
-    };
-    add("Divine Orb", 1, Style::STier, 30.0, 30.0, 130.0, false, 1);
-    add("Chaos Orb", 3, Style::Other, 330.0, 30.0, 160.0, false, 2);
-    add("Orb of Annulment", 1, Style::Other, 640.0, 30.0, 220.0, false, 3);
-    add("Exalted Orb", 1, Style::Other, 30.0, 110.0, 130.0, false, 4);
-    add("Orb of Alchemy", 1, Style::Other, 330.0, 110.0, 160.0, false, 5);
-    add("Vaal Orb", 4, Style::Other, 640.0, 110.0, 120.0, true, 6);
-    add("Silk Robe", 1, Style::Unique, 30.0, 190.0, 130.0, false, 7);
-    add("Temporalis", 1, Style::Unique, 330.0, 190.0, 160.0, false, 8);
-    for (it, name) in &samples {
-        // faux label box
-        p.cv.fill_rrect(Rect::new(it.x as f32, it.y as f32, it.w as f32, it.h as f32), 2.0, Color::rgb(210, 178, 135));
-        p.cv.text(p.fonts, it.x as f32 + 8.0, it.y as f32 + 3.0, name, 18.0, false, Color::rgb(0, 0, 0));
-        p.badge(it, (it.x, it.y));
     }
-    let mut card = |id: u64, x: f64, y: f64, c: LookupCard| {
-        let mut pay = Payload::lookup(c);
-        pay.hover = true;
-        let it = item(id, x, y, 130.0, Some(pay.clone()), true);
-        p.cv.fill_rrect(Rect::new(x as f32 - 20.0, y as f32 - 8.0, 260.0, 120.0), 3.0, Color::rgba(8, 8, 8, 240));
-        p.cv.stroke_rrect(Rect::new(x as f32 - 20.0, y as f32 - 8.0, 260.0, 120.0), 3.0, 2.0, Color::rgb(120, 100, 70));
-        p.cv.text(p.fonts, x as f32 + 20.0, y as f32, "Heavy Belt", 20.0, true, Color::rgb(200, 200, 200));
-        p.lookup_card(&it, (x, y), &pay);
-    };
-    let base = LookupCard { title: "Heavy Belt · ilvl 81".into(), smart: None, usual_ex: None, state: LookupState::Ready, low_ex: 1.0, avg_ex: 1.0, high_ex: 1.0, total: 3377, sampled: 10,
-                            caution: vec!["crowded (3377 listings): asking prices race to the bottom".into()], extra_l: 90.0, extra_r: 90.0, due: 0.0 };
-    card(10, 60.0, 290.0, base.clone());
-    card(11, 400.0, 290.0, LookupCard { title: "Heavy Belt · ilvl 82 · magic, 2 mods".into(), low_ex: 12.0, avg_ex: 61.5, high_ex: 240.0, total: 38, sampled: 10,
-         caution: vec!["wide spread: the average is skewed".into()], ..base.clone() });
-    card(12, 760.0, 290.0, LookupCard { title: "Stellar Amulet · ilvl 80 · magic, 1 mod".into(), low_ex: 450.0, avg_ex: 520.0, high_ex: 600.0, total: 2, sampled: 2,
-         caution: vec!["thin market (2 listings): price unreliable".into()], ..base.clone() });
-    card(13, 60.0, 450.0, LookupCard { title: "Heavy Belt · ilvl 81".into(), state: LookupState::Pending, due: unix_now() + 14.4, usual_ex: Some(1.0), ..Default::default() });
-    card(14, 400.0, 450.0, LookupCard { title: "Gold Ring · ilvl 79".into(), state: LookupState::Failed("the trade site wants a break: ready in 9 min".into()), ..Default::default() });
-    card(15, 760.0, 450.0, LookupCard { title: "Lapis Amulet · ilvl 70".into(), state: LookupState::NoListings, ..Default::default() });
-    card(19, 1160.0, 290.0, LookupCard { title: "Gloomform · rolls 44%".into(), state: LookupState::Usual, usual_ex: Some(1.0), ..Default::default() });
+    let base = LookupCard { title: String::new(), state: LookupState::Ready, low_ex: 1.0, avg_ex: 1.0, high_ex: 1.0, total: 3377, sampled: 10,
+        caution: vec!["crowded (3377 listings): asking prices race to the bottom".into()], ..Default::default() };
     let smart = |confidence, matched, at_least| Some(crate::smart::Estimate { confidence, matched, of: 5, sellers: 9, at_least,
         keys: ["30% increased Movement Speed", "life 139", "elemental resistance 83", "chaos resistance 17", "armour 1200"].map(String::from).to_vec() });
-    card(16, 60.0, 600.0, LookupCard { title: "Monument Greaves · ilvl 78 · rare".into(), low_ex: 240.0, avg_ex: 420.0, high_ex: 900.0, total: 23, smart: smart(Confidence::High, 5, false), caution: vec![], ..base.clone() });
-    card(17, 560.0, 600.0, LookupCard { title: "Monument Greaves · ilvl 82 · rare".into(), low_ex: 12.0, avg_ex: 61.5, high_ex: 240.0, total: 38, smart: smart(Confidence::Low, 3, true), caution: vec![], ..base.clone() });
-    card(18, 980.0, 600.0, LookupCard { title: "Foxshade · corrupted · rolls 84%".into(), low_ex: 1494.0, avg_ex: 2690.0, high_ex: 2989.0, total: 8, usual_ex: Some(1.0),
-        caution: vec![], smart: Some(crate::smart::Estimate { confidence: Confidence::Low, matched: 2, of: 4,
-        keys: ["corrupted", "4 sockets", "+30 to Dexterity (100%)", "+107 to Evasion Rating (68%)"].map(String::from).to_vec(), sellers: 8, at_least: true }), ..base.clone() });
+    let cards = [
+        ("Heavy Belt", base.clone()),
+        ("Stellar Amulet", LookupCard { low_ex: 450.0, avg_ex: 520.0, high_ex: 600.0, total: 2, sampled: 2, caution: vec!["thin market (2 listings): price unreliable".into()], ..base.clone() }),
+        ("Heavy Belt", LookupCard { state: LookupState::Pending, due: unix_now() + 14.4, usual_ex: Some(1.0), caution: vec![], ..base.clone() }),
+        ("Gold Ring", LookupCard { state: LookupState::Failed("the trade site wants a break: ready in 9 min".into()), caution: vec![], ..base.clone() }),
+        ("Lapis Amulet", LookupCard { state: LookupState::NoListings, caution: vec![], ..base.clone() }),
+        ("Gloomform", LookupCard { state: LookupState::Usual, usual_ex: Some(1.0), caution: vec![], ..base.clone() }),
+        ("Monument Greaves", LookupCard { low_ex: 240.0, avg_ex: 420.0, high_ex: 900.0, total: 23, smart: smart(Confidence::High, 5, false), caution: vec![], ..base.clone() }),
+        ("Foxshade", LookupCard { low_ex: 1494.0, avg_ex: 2690.0, high_ex: 2989.0, total: 8, usual_ex: Some(1.0), smart: smart(Confidence::Low, 2, true), caution: vec![], ..base.clone() }),
+    ];
+    for (i, (name, card)) in cards.into_iter().enumerate() {
+        let (x, y) = (270.0 + 620.0 * (i % 4) as f32, 680.0 + 260.0 * (i / 4) as f32);
+        let tw = p.fonts.measure(name, 36.0);
+        p.frame(Rect::new(x - 176.0, y - 12.0, tw + 352.0, 60.0), false);
+        let base = p.fonts.line(36.0).0;
+        p.cv.text(p.fonts, x, y + 21.0 - base, name, 36.0, Color::rgb(170, 158, 130));
+        let it = ShownItem { id: 0, x: x as f64, y: y as f64, w: tw as f64, h: 21.0, hover: true, payload: None };
+        p.gear_price(&it, (it.x, it.y), &Payload::lookup(card));
+    }
+    p.status_line(true);
     drop(p);
-    let mut raw = Vec::with_capacity((w * h * 4) as usize);
-    for &q in px.iter() {
-        let a = q >> 24;
-        // composite over a dark 'ground' for viewing
-        let ground = [30u32, 26, 22];
-        let ch = |c: u32, g: u32| (c + g * (255 - a) / 255).min(255) as u8;
-        raw.extend_from_slice(&[ch((q >> 16) & 255, ground[0]), ch((q >> 8) & 255, ground[1]), ch(q & 255, ground[2]), 255]);
-    }
-    if let Some(img) = image::RgbaImage::from_raw(w as u32, h as u32, raw) {
-        let _ = img.save(out);
-    }
+    save_over(&px, w, h, |_| [52, 46, 38], out);
 }
 
 // ------------------------------------------------------------- render loop
@@ -611,6 +774,8 @@ pub fn overlay_thread(sh: Arc<Shared>) {
     let mut shown_rect: Option<Rect4> = None;
     let mut visible = false;
     let mut last_front = 0.0;
+    let mut born: HashMap<u64, f64> = HashMap::new();
+    let mut greeted = false;
     let dump_path = std::env::var_os("LOOTLENS_DUMP_OVERLAY").map(std::path::PathBuf::from);
     let mut last_dump = 0.0;
     let mut dump_n = 0u32;
@@ -638,6 +803,9 @@ pub fn overlay_thread(sh: Arc<Shared>) {
         if !visible {
             unsafe { let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE); }
             visible = true;
+            if !std::mem::replace(&mut greeted, true) {
+                sh.hud.lock().toast("LootLens is on \u{00b7} Ctrl+Alt+I for details, O for options, L to hide");
+            }
         }
         if surf.as_ref().is_none_or(|s| s.w != rect.2 || s.h != rect.3) {
             surf = Surface::new(rect.2, rect.3);
@@ -653,45 +821,28 @@ pub fn overlay_thread(sh: Arc<Shared>) {
         }
 
         let cfg = sh.cfg.read().clone();
-        let rates = sh.prices.rates();
         let fr = sh.frame.lock().clone();
         smoother.latency = cfg.lead_ms / 1000.0;
         let inputs: Vec<SmoothInput> = fr.items.iter().map(|i| SmoothInput { id: i.id, x: i.x, y: i.y, hover: i.hover }).collect();
-        let disp = smoother.update(now_s(), fr.t, fr.vx, fr.vy, &inputs);
-        let min_ex = cfg.min_show_ex(&rates);
+        let now = now_s();
+        let disp = smoother.update(now, fr.t, fr.vx, fr.vy, &inputs);
+        // prices fade in within a tenth of a second instead of popping up
+        born.retain(|id, _| fr.items.iter().any(|i| i.id == *id));
+        let stale = now - fr.t > 0.4; // the follower stopped producing frames: don't show frozen badges
+        let items: Vec<_> = fr.items.iter().filter(|_| !stale).map(|i| {
+            let age = now - *born.entry(i.id).or_insert(now);
+            (i, disp.get(&i.id).copied().unwrap_or((i.x, i.y)), (0.25 + age / 0.12).min(1.0) as f32)
+        }).collect();
+        // panels don't move, so what is drawn on the stash needs no follower
+        let stash = {
+            let m = sh.marks.lock();
+            if m.at.is_some_and(|t| t.elapsed() < Duration::from_millis(1500)) { StashView { marks: m.items.clone(), open: m.open[0], sum: m.panels[0].clone() } } else { StashView::default() }
+        };
 
         let (w, h) = (s.w, s.h);
-        let mut p = Painter { cv: Canvas { w, h, px: s.pixels() }, fonts: &mut fonts, icons: &mut icons, sh: &sh, cfg: &cfg, rates };
+        let mut p = Painter::new(Canvas { w, h, px: s.pixels(), alpha: 1.0 }, &mut fonts, &mut icons, &sh, &cfg);
         p.cv.clear();
-        // value borders in the stash / inventory (panels don't move, so no follower needed)
-        let (marks, stash_open, stash_sum) = {
-            let m = sh.marks.lock();
-            if m.at.is_some_and(|t| t.elapsed() < Duration::from_millis(1500)) { (m.items.clone(), m.open[0], m.panels[0].clone()) } else { (vec![], false, None) }
-        };
-        p.stash_borders(&marks, cfg.highlight_ex.max(min_ex));
-        let stale = now_s() - fr.t > 0.4; // the follower stopped producing frames: don't show frozen badges
-        for it in fr.items.iter().filter(|_| !stale) {
-            let Some(pay) = it.payload.as_deref() else { continue };
-            let lookup = pay.kind == PayKind::Lookup;
-            if pay.kind == PayKind::Gold || (pay.value_ex.is_none() && !lookup) {
-                continue;
-            }
-            if !lookup && pay.max_ex < min_ex {
-                continue;
-            }
-            let wanted = if it.hover { cfg.show_hover_badges } else { cfg.show_ground_badges };
-            if !wanted && !lookup {
-                continue;
-            }
-            let pos = disp.get(&it.id).copied().unwrap_or((it.x, it.y));
-            p.badge(it, pos);
-        }
-        if let Some(sum) = stash_sum.as_ref().filter(|_| stash_open) {
-            p.wealth_panel(sum, &marks); // instead of the HUD, which sits where the stash grid is
-        } else if !stash_open {
-            p.hud();
-        }
-        p.toast();
+        compose(&mut p, &items, &stash, sh.details.load(Ordering::Relaxed));
         drop(p);
         if let Some(dp) = &dump_path {
             let has_card = fr.items.iter().any(|i| i.payload.as_deref().is_some_and(|p| p.kind == PayKind::Lookup));

@@ -14,6 +14,7 @@ mod clientlog;
 mod config;
 mod digits;
 mod earnings;
+mod edges;
 mod draw;
 mod engine;
 mod filter;
@@ -95,6 +96,58 @@ fn scan_image(path: &str, cfg: &Config) -> Result<()> {
     Ok(())
 }
 
+/// `--preview IMAGE OUT [--details]`: draw the overlay onto a saved screenshot as it would have looked in the game.
+/// The cursor comes from the recording's own notes; a gear price is a made-up one.
+fn preview_cli(path: &str, out: &str, cfg: Config) -> Result<()> {
+    WindowsOcr::init_thread();
+    let prices = Arc::new(PriceBook::new(util::app_dir().join("cache"), &cfg.league));
+    prices.refresh(cfg.price_refresh_minutes as f64 * 60.0, false);
+    let (data, w, h) = pipeline::load_bgra(path)?;
+    let frame = shared::FullFrame { data, w, h };
+    let bgra = &frame.data;
+    let pipe = Pipeline::new(WindowsOcr::new("en-US")?, ItemMatcher::new(&prices.names(), cfg.min_match_score), cfg.masks.clone());
+    let fr = pipe.process(bgra, w, h);
+    let notes: serde_json::Value = std::fs::read(std::path::Path::new(path).with_extension("json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let cursor = (notes["cursor"][0].as_f64().unwrap_or(0.0), notes["cursor"][1].as_f64().unwrap_or(0.0));
+    let shown = |id: u64, l: &ocr::OcrLine, hover: bool, mut pay: valuation::Payload| {
+        pay.hover = hover;
+        pay.reach = engine::box_around(&frame, l, hover);
+        follower::ShownItem { id, x: l.x as f64, y: l.y as f64, w: l.w as f64, h: l.h as f64, hover, payload: Some(Arc::new(pay)) }
+    };
+    let mut items = vec![];
+    let mut hovered: Vec<(f64, follower::ShownItem)> = vec![];
+    for (i, d) in fr.dets.iter().enumerate() {
+        let Some(pay) = valuation::value_label(&prices, &d.name, d.qty, d.style) else { continue };
+        let it = shown(i as u64, &d.line, d.kind == matcher::Kind::Hover, pay);
+        if it.hover {
+            let gap = |a: f64, len: f64, c: f64| (a - c).max(c - a - len).max(0.0);
+            hovered.push((gap(it.x, it.w, cursor.0).hypot(gap(it.y, it.h, cursor.1)), it));
+        } else {
+            items.push(it);
+        }
+    }
+    let tips = trade::load_trade_data(trade::TradeClient::new("").agent()).map(|data| tooltip::analyze_all(&fr.lines, bgra, w, h, &data)).unwrap_or_default();
+    if let Some(t) = tooltip::nearest(tips, (cursor.0 as f32, cursor.1 as f32)) {
+        let smart = smart::Estimate { confidence: smart::Confidence::Medium, matched: 4, of: 5, sellers: 9, at_least: false,
+            keys: ["life 139", "elemental resistance 83", "strength 42", "armour 1030"].map(String::from).to_vec() };
+        let card = trade::LookupCard { state: trade::LookupState::Ready, low_ex: 24.0, avg_ex: 42.0, high_ex: 90.0, total: 23, sampled: 10, smart: Some(smart), ..Default::default() };
+        items.push(shown(u64::MAX, &t.header, true, valuation::Payload::lookup(card)));
+    } else {
+        hovered.sort_by(|a, b| a.0.total_cmp(&b.0));
+        items.extend(hovered.into_iter().next().map(|h| h.1));
+    }
+    let scan = engine::build_icon_lib(&prices).map(|lib| stash::scan_frame(bgra, w, h, &lib, true, &|n| prices.exalted_value(n, 1)));
+    let (tx, _rx) = crossbeam_channel::unbounded();
+    let sh = Shared::new(cfg, prices, tx, true);
+    if let Some(it) = items.iter().find(|i| !i.hover && i.payload.as_ref().is_some_and(|p| p.value_ex.is_some())) {
+        let p = it.payload.as_ref().unwrap();
+        sh.hud.lock().session.add(tracker::DropEvent { name: p.label.clone(), qty: p.qty, value_ex: p.value_ex, at: util::unix_now() });
+    }
+    overlay::render_preview(&sh, bgra, w, h, &items, scan.as_ref(), std::env::args().any(|a| a == "--details"), std::path::Path::new(out));
+    println!("{out}: {} items, {}", items.len(), if fr.market { "market open (nothing is shown in the game)" } else { "ok" });
+    Ok(())
+}
+
 /// `--problems IMAGE...`: what the problem reports would flag in saved frames.
 fn problems_cli(files: &[String], cfg: &Config) -> Result<()> {
     WindowsOcr::init_thread();
@@ -173,7 +226,7 @@ fn stash_scan_cli(path: &str, cfg: &Config) -> Result<()> {
                 wl.observe_inventory(sum, 200000.0);
             }
         }
-        overlay::render_stash_preview(&sh, &bgra, w, h, &scan, std::path::Path::new(&out));
+        overlay::render_preview(&sh, &bgra, w, h, &[], Some(&scan), false, std::path::Path::new(&out));
         println!("preview written to {out}");
     }
     let mut marks = scan.marks;
@@ -262,6 +315,9 @@ fn main() -> Result<()> {
     let mut cfg = Config::load();
     if let Some(i) = args.iter().position(|a| a == "--scan") {
         return scan_image(args.get(i + 1).map(String::as_str).unwrap_or("frame.png"), &cfg);
+    }
+    if let Some(i) = args.iter().position(|a| a == "--preview").filter(|i| args.len() > i + 2) {
+        return preview_cli(&args[i + 1], &args[i + 2], cfg);
     }
     if let Some(i) = args.iter().position(|a| a == "--problems") {
         return problems_cli(&args[i + 1..], &cfg);

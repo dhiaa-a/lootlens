@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use regex::Regex;
 
-use crate::matcher::{Detection, ItemMatcher, Kind, normalize, ratio100};
+use crate::matcher::{Detection, ItemMatcher, Kind, in_capitals, normalize, ratio100};
 use crate::ocr::{OcrLine, WindowsOcr, to_ocr_gray};
 use crate::style::{Rarity, Style, label_style, rarity_from_color};
 
@@ -47,6 +47,7 @@ impl Pipeline {
             .matcher
             .detect(&lines)
             .into_iter()
+            .filter(|d| in_capitals(&d.line.text))
             // a label cut by the window edge reads as a different, shorter name
             .filter(|d| d.line.x > m && d.line.y > m && d.line.x + d.line.w < w - m && d.line.y + d.line.h < h - m)
             .filter(|d| d.kind == Kind::Hover || !in_hud(&d.line, &hud, w, h))
@@ -100,6 +101,15 @@ fn in_hud(l: &OcrLine, areas: &[[f32; 4]], w: i32, h: i32) -> bool {
     areas.iter().any(|m| x >= m[0] && x < m[2] && y >= m[1] && y < m[3])
 }
 
+/// The currency exchange's list of items to choose from, known by the column of categories on its left. Its
+/// title is often behind a tooltip.
+fn item_chooser(lines: &[OcrLine], h: i32) -> bool {
+    const CATEGORIES: &[&str] = &["owned", "currency", "essences", "delirium", "breach", "abyss", "atziri's temple", "fragments", "runes", "ritual", "soul cores", "idols",
+        "uncut gems", "expedition", "gems", "conquerors"];
+    let column: Vec<&OcrLine> = lines.iter().filter(|l| CATEGORIES.contains(&normalize(&l.text).as_str())).collect();
+    column.iter().any(|a| column.iter().filter(|b| (a.x - b.x).abs() <= 12 * h / 1440).count() >= 5)
+}
+
 /// Is the market (item search) or the currency exchange open? Prices are already on screen there, so the
 /// overlay stays out of the way.
 /// Any one of its fixed texts is enough: a tooltip or the item list can cover the others.
@@ -107,7 +117,7 @@ pub fn market_open(lines: &[OcrLine], w: i32, h: i32) -> bool {
     let has = |what: &str, min: f64| lines.iter().any(|l| ratio100(&normalize(&l.text), what) >= min);
     // the title of the left panel; its first word is often lost
     let title = lines.iter().any(|l| l.x + l.w < w / 3 && l.y < h / 9 && matches!(normalize(&l.text).as_str(), "the market" | "market"));
-    title || has("negotiable price", 85.0) || has("currency exchange", 85.0) || has("market ratio", 85.0) || (has("i want", 95.0) && has("i have", 95.0))
+    title || item_chooser(lines, h) || has("negotiable price", 85.0) || has("currency exchange", 85.0) || has("market ratio", 85.0) || (has("i want", 95.0) && has("i have", 95.0))
 }
 
 /// The asking price at the bottom of a listed item's tooltip ("5x Divine Orb", then the gold fee) is not an
@@ -169,6 +179,16 @@ mod tests {
 
     fn det(name: &str, x: i32, y: i32, w: i32, kind: Kind) -> Detection {
         Detection { name: name.into(), qty: 1, score: 100.0, line: OcrLine::new(name, x, y, w, 19), kind, style: Style::Other }
+    }
+
+    #[test]
+    fn the_exchanges_list_of_items_is_known_without_its_title() {
+        // seen live: a tooltip lay over the title, and every item in the list got a price
+        let words = ["OWNED", "CURRENCY", "ESSENCES", "DELIRIUM", "ATZIRI'S TEMPLE", "SOUL CORES", "UNCUT GEMS"];
+        let column: Vec<OcrLine> = words.iter().enumerate().map(|(i, t)| OcrLine::new(t, 268 + (i as i32 % 3), 266 + 54 * i as i32, 100, 18)).collect();
+        assert!(market_open(&column, 2560, 1440));
+        let scattered: Vec<OcrLine> = words.iter().enumerate().map(|(i, t)| OcrLine::new(t, 268 + 90 * i as i32, 266 + 54 * i as i32, 100, 18)).collect();
+        assert!(!market_open(&scattered, 2560, 1440));
     }
 
     #[test]

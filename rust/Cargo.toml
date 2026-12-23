@@ -9,7 +9,7 @@ anyhow = "1"
 fontdue = "=0.8.0"
 crossbeam-channel = "0.5"
 eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
-image = { version = "0.25", default-features = false, features = ["png", "webp", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["png", "webp", "jpeg", "tga"] }
 log = "0.4"
 parking_lot = "0.12"
 rapidfuzz = "0.5"

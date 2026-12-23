@@ -74,8 +74,6 @@ pub struct Config {
     pub filter_base: String, // the filter it is built on (remembered once ours is active)
     pub window_title: String,
     pub client_log: String,
-    pub hud_x: f32,
-    pub hud_y: f32,
     pub require_focus: bool,
     pub exclude_from_capture: bool,
     pub masks: Vec<[f32; 4]>,
@@ -112,8 +110,6 @@ impl Default for Config {
             filter_base: String::new(),
             window_title: "Path of Exile 2".into(),
             client_log: String::new(),
-            hud_x: 0.012,
-            hud_y: 0.30,
             require_focus: true,
             exclude_from_capture: true,
             masks: DEFAULT_MASKS.to_vec(),

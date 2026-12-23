@@ -71,6 +71,7 @@ pub struct Shared {
     pub reset_req: AtomicBool,
     pub snap_req: AtomicBool,
     pub overlay_hidden: AtomicBool,
+    pub details: AtomicBool, // the panel with everything (Ctrl+Alt+I) is open
     pub options_req: AtomicBool,
     pub own_hwnds: Mutex<Vec<isize>>,
     pub stop: AtomicBool,
@@ -100,6 +101,7 @@ impl Shared {
             reset_req: AtomicBool::new(false),
             snap_req: AtomicBool::new(false),
             overlay_hidden: AtomicBool::new(false),
+            details: AtomicBool::new(false),
             options_req: AtomicBool::new(false),
             own_hwnds: Mutex::new(vec![]),
             stop: AtomicBool::new(false),

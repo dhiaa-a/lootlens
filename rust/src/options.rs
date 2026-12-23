@@ -101,7 +101,7 @@ impl OptionsHost {
 
 fn settings_tab(ui: &mut egui::Ui, ctx: &egui::Context, sh: &Shared, flag: &AtomicBool, c: &mut crate::config::Config) -> bool {
     let mut changed = false;
-    ui.label(RichText::new("In game: Ctrl+Alt+U currency · M minimum value · [ ] badge lead · K item lookup").weak());
+    ui.label(RichText::new("In game: Ctrl+Alt+I details · U currency · M minimum value · K gear prices · L hide").weak());
     ui.add_space(8.0);
     egui::Grid::new("opts").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
         ui.label("Show prices in");
@@ -124,7 +124,7 @@ fn settings_tab(ui: &mut egui::Ui, ctx: &egui::Context, sh: &Shared, flag: &Atom
         ui.label("Gold border from (ex)");
         changed |= ui.add(egui::DragValue::new(&mut c.highlight_ex).range(0.0..=1_000_000.0).speed(1.0)).changed();
         ui.end_row();
-        ui.label("Sound alert from (ex)");
+        ui.label("Sound and floor prices from (ex)");
         ui.horizontal(|ui| {
             changed |= ui.add(egui::DragValue::new(&mut c.alert_ex).range(0.0..=1_000_000.0).speed(1.0)).changed();
             changed |= ui.checkbox(&mut c.alert_sound, "beep").changed();
@@ -135,7 +135,7 @@ fn settings_tab(ui: &mut egui::Ui, ctx: &egui::Context, sh: &Shared, flag: &Atom
         ui.end_row();
         ui.label("Hovered items");
         changed |= ui.checkbox(&mut c.show_hover_badges, "price items I hover").changed();
-        changed |= ui.checkbox(&mut c.show_ground_badges, "floating prices on items on the ground").changed();
+        changed |= ui.checkbox(&mut c.show_ground_badges, "price tags on valuable labels on the ground").changed();
         ui.end_row();
         ui.label("Stash borders");
         changed |= ui.checkbox(&mut c.stash_borders, "outline valuable items in stash / inventory").changed();

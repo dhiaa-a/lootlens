@@ -247,3 +247,16 @@ check suggest screen reading at the least. Memory reading can't be ruled out, an
 - No more refusals: a lookup starts when there is room for a search and its offers, the rest waits in line with a countdown.
 - Only a break the site itself asks for is reported as such; uniques still show their usual price then.
 - Also seen in the headers: 600 searches and 1000 offer requests per 6 hours. Three items a minute for more than 3 hours would reach it.
+
+### The overlay in the game's own style (2026-12-23)
+- What made it annoying: a permanent box of 12 to 19 lines, a floating price on every 0.2 ex drop, rounded boxes in another typeface, and
+  a price on each of about 20 entries of the Currency Exchange's item chooser (its title was behind a tooltip, so the window was not recognised).
+- The game's look, measured: panels nearly black, a bronze line (107,78,44), two dark rows, a second line (113,93,58); 13 px from the edge of a
+  currency tooltip to its title; text is Fontin SmallCaps, 28 px a line, titles 36 px (at 1440p).
+- Fontin is not ours to ship. Path of Building installs it as bitmap sheets, which are read from there if present; otherwise Palatino.
+- OCR boxes are up to 10 px off on gear titles and coloured labels, too much to attach anything to. `edges.rs` finds the real edges: the lines
+  above a tooltip title, and a label's background measured along the margins above and below the letters (OCR may miss letters).
+- Only capitals are items: of 102 recorded "ground" readings, 56 were in small letters, all from lists or chat (exchange, Expedition's Runeshape
+  list, which had added about 95 ex to one session). All 76 real tooltip titles and gold labels were in capitals.
+- Near misses in the problem reports now need a box around the text: 42 flagged signs in 148 saved pictures became 7.
+- One frame costs 0.8 ms to draw, most of it clearing the picture.

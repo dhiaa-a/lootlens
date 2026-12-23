@@ -19,12 +19,13 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use crate::clientlog::CopiedItem;
-use crate::matcher::{Detection, ItemMatcher, Kind, is_property_line, normalize, ratio100};
+use crate::matcher::{Detection, ItemMatcher, Kind, in_capitals, is_property_line, normalize, ratio100};
 use crate::ocr::OcrLine;
 use crate::pipeline::FrameResult;
 use crate::shared::FullFrame;
 use crate::smart::GearText;
 use crate::stash::CellMark;
+use crate::style::label_colors;
 use crate::trade::stat_template;
 use crate::win::Rect4;
 
@@ -96,12 +97,6 @@ fn room_before(f: &FullFrame, l: &OcrLine) -> bool {
     wide >= 2
 }
 
-/// Item names are printed in capitals; quests, chat and menus are not.
-fn in_capitals(text: &str) -> bool {
-    let (up, low) = (text.chars().filter(|c| c.is_uppercase()).count(), text.chars().filter(|c| c.is_lowercase()).count());
-    up >= 5 * low
-}
-
 /// Finds near misses. Every text is judged once, so a line that stays on screen costs nothing.
 #[derive(Default)]
 pub struct Judge {
@@ -125,12 +120,17 @@ impl Judge {
         }
         for l in fr.lines.iter().filter(|l| (8..=45).contains(&l.text.chars().count()) && in_capitals(&l.text) && !is_property_line(&l.text)) {
             let near = self.seen.entry(l.text.clone()).or_insert_with(|| m.near_miss(&l.text).filter(|_| base_of(&l.text).is_none_or(|b| m.has(&b))));
-            if let Some((name, score)) = near {
+            // monsters, areas and menus are written in capitals too, but only a label has a box around it
+            if let Some((name, score)) = near.as_ref().filter(|_| in_a_box(f, l)) {
                 out.push(Suspicion::new("near-miss", format!("{:?} is {score:.0}% {name}", l.text), rect_of(l), 0.6).same_as(name));
             }
         }
         out
     }
+}
+
+fn in_a_box(f: &FullFrame, l: &OcrLine) -> bool {
+    label_colors(&f.data, f.w, f.h, l.x, l.y, l.w, l.h).is_some_and(|(back, _)| crate::edges::label(&f.data, f.w, f.h, (l.x, l.y, l.w, l.h), back).is_some())
 }
 
 /// A tooltip with an item level but no price: its first line.
@@ -402,13 +402,23 @@ mod tests {
     #[test]
     fn signs_in_a_frame() {
         let m = ItemMatcher::new(&["Exalted Orb", "Greater Regal Orb", "Chaos Orb"].map(String::from), 86.0);
-        let lines = ["GREATFR RECAL 0RB", "X CHAOS ORB", "THE TRIALMASTER", "WAXED JACKET", "Greatfr Recal Orb"].iter().enumerate().map(|(i, t)| OcrLine::new(t, 500, 100 * i as i32, 200, 23)).collect();
+        let lines = ["GREATFR RECAL 0RB", "X CHAOS ORB", "THE TRIALMASTER", "WAXED JACKET", "Greatfr Recal Orb"].iter().enumerate().map(|(i, t)| OcrLine::new(t, 500, 11 + 100 * i as i32, 200, 23)).collect();
         let fr = FrameResult { dets: vec![det("Chaos Orb", 1, Kind::Ground, "X CHAOS ORB"), det("Chaos Orb", 8, Kind::Ground, "8X CHAOS ORB")], lines, ocr_ms: 0.0, market: false };
-        let blank = FullFrame { data: vec![0; 1000 * 700 * 4], w: 1000, h: 700 };
-        let got = Judge::default().in_frame(&blank, &fr, &m, &|_| Some("Chaos Orb".into()));
+        // a yellow label with black letters around every line
+        let mut f = FullFrame { data: vec![0; 1000 * 700 * 4], w: 1000, h: 700 };
+        for i in 0..5 {
+            for (y, x) in (100 * i..100 * i + 45).flat_map(|y| (490..712).map(move |x| (y, x))) {
+                let letter = (111 + 100 * (i - 1)..134 + 100 * (i - 1)).contains(&y) && (500..700).contains(&x) && x % 10 < 4;
+                f.data[((y * f.w + x) * 4) as usize..][..3].copy_from_slice(&if letter { [0, 0, 0] } else { [90, 230, 240] });
+            }
+        }
+        let got = Judge::default().in_frame(&f, &fr, &m, &|_| Some("Chaos Orb".into()));
         assert_eq!(got.iter().map(|s| s.kind).collect::<Vec<_>>(), ["stack-size", "near-miss"]);
         assert!(got[1].what.contains("Greater Regal Orb"));
-        assert!(Judge::default().in_frame(&blank, &fr, &m, &|_| Some("Waxed Jacket".into())).len() == 1);
+        assert!(Judge::default().in_frame(&f, &fr, &m, &|_| Some("Waxed Jacket".into())).len() == 1);
+        // the same words without a box: a monster, an area or a menu
+        let blank = FullFrame { data: vec![0; 1000 * 700 * 4], ..f };
+        assert!(Judge::default().in_frame(&blank, &fr, &m, &|_| Some("Chaos Orb".into())).len() == 1);
     }
 
     #[test]

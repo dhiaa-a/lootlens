@@ -53,8 +53,6 @@ pub struct LookupCard {
     pub total: u32,   // total matching listings on the trade site
     pub sampled: u32, // how many (cheapest first) the stats are computed from
     pub caution: Vec<String>,
-    pub extra_l: f32, // tooltip panel extent beyond the tracked header box (px), so the card sits outside it
-    pub extra_r: f32,
     pub due: f64, // while pending: when its turn comes (unix time, 0 = being looked up)
     pub usual_ex: Option<f64>, // uniques: what poe.ninja says for the name
     pub smart: Option<Estimate>, // rare items: estimated from comparable listings (avg = the estimate)

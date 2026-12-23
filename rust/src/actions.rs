@@ -17,6 +17,9 @@ pub fn actions_thread(sh: Arc<Shared>, rx: Receiver<Hotkey>) {
             Hotkey::Toggle => {
                 sh.overlay_hidden.fetch_xor(true, Ordering::AcqRel);
             }
+            Hotkey::Details => {
+                sh.details.fetch_xor(true, Ordering::AcqRel);
+            }
             Hotkey::Reset => sh.reset_req.store(true, Ordering::Release),
             Hotkey::Snapshot => {
                 sh.snap_req.store(true, Ordering::Release);

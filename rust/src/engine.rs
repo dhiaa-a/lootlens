@@ -406,6 +406,7 @@ pub fn scanner_thread(sh: Arc<Shared>) {
             }
             let mut p = pays[di].clone();
             p.hover = t.kind == Kind::Hover;
+            p.reach = box_around(&frame, &dets[di].line, p.hover).or(t.payload.as_ref().and_then(|p| p.reach));
             if p.kind == PayKind::Currency {
                 p.qty = p.qty.max(t.qty);
                 if let Some(e) = sh.prices.get(&p.name) {
@@ -655,6 +656,16 @@ fn blank(f: &mut FullFrame, r: win::Rect4) -> Option<win::Rect4> {
     Some((x0, y0, x1 - x0, y1 - y0))
 }
 
+/// The box the game draws around a line of text: its label, or the tooltip it is the title of.
+pub fn box_around(f: &FullFrame, l: &crate::ocr::OcrLine, tooltip: bool) -> Option<crate::edges::Reach> {
+    let at = (l.x, l.y, l.w, l.h);
+    if tooltip {
+        return crate::edges::tooltip(&f.data, f.w, f.h, at);
+    }
+    let (back, _) = crate::style::label_colors(&f.data, f.w, f.h, l.x, l.y, l.w, l.h)?;
+    crate::edges::label(&f.data, f.w, f.h, at, back)
+}
+
 /// Hovered base/magic item -> trade lookup card, anchored to the tooltip header.
 fn tooltip_item(
     sh: &Shared, cfg: &crate::config::Config, lines: &[crate::ocr::OcrLine], frame: &FullFrame, gray_half: &Gray,
@@ -726,11 +737,11 @@ fn tooltip_item(
         e.card.clone()
     })?;
     card.usual_ex = usual_ex;
-    card.extra_l = (tip.header.x - tip.left).max(0) as f32;
-    card.extra_r = (tip.right - (tip.header.x + tip.header.w)).max(0) as f32;
     let hd = &tip.header;
+    let mut pay = Payload::lookup(card);
+    pay.reach = crate::edges::tooltip(&frame.data, frame.w, frame.h, (hd.x, hd.y, hd.w, hd.h));
     let tpl = make_template(gray_half, hd.x as f64, hd.y as f64, hd.w as f64, hd.h as f64)?;
-    let mut it = FollowItem::new(LOOKUP_ID, hd.x as f64, hd.y as f64, hd.w as f64, hd.h as f64, Some(tpl), Some(Arc::new(Payload::lookup(card))), true);
+    let mut it = FollowItem::new(LOOKUP_ID, hd.x as f64, hd.y as f64, hd.w as f64, hd.h as f64, Some(tpl), Some(Arc::new(pay)), true);
     it.misses = 0;
     Some(it)
 }

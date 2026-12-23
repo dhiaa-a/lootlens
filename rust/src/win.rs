@@ -169,9 +169,10 @@ pub enum Hotkey {
     LeadDown,
     LeadUp,
     CycleLookup,
+    Details,
 }
 
-const HOTKEYS: [(Hotkey, u32); 9] = [
+const HOTKEYS: [(Hotkey, u32); 10] = [
     (Hotkey::Toggle, b'L' as u32),
     (Hotkey::Reset, b'X' as u32),
     (Hotkey::Snapshot, b'S' as u32),
@@ -181,6 +182,7 @@ const HOTKEYS: [(Hotkey, u32); 9] = [
     (Hotkey::LeadDown, 0xDB), // [
     (Hotkey::LeadUp, 0xDD),   // ]
     (Hotkey::CycleLookup, b'K' as u32),
+    (Hotkey::Details, b'I' as u32),
 ];
 
 /// Register Ctrl+Alt+<key> hotkeys on a dedicated message-loop thread.
