@@ -23,7 +23,7 @@ const UP: Color32 = Color32::from_rgb(110, 210, 120);
 const DOWN: Color32 = Color32::from_rgb(235, 95, 85);
 const WARN: Color32 = Color32::from_rgb(240, 170, 70);
 
-static ICON: std::sync::LazyLock<Arc<egui::IconData>> = std::sync::LazyLock::new(|| {
+pub static ICON: std::sync::LazyLock<Arc<egui::IconData>> = std::sync::LazyLock::new(|| {
     let img = image::load_from_memory(include_bytes!("../../installer/icon.png")).map(|i| i.to_rgba8()).unwrap_or_default();
     Arc::new(egui::IconData { width: img.width(), height: img.height(), rgba: img.into_raw() })
 });

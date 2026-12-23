@@ -449,6 +449,7 @@ fn main() -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("LootLens host")
+            .with_icon(options::ICON.clone()) // eframe puts this one on the first window that is clicked
             .with_decorations(false)
             .with_taskbar(false)
             .with_active(false)
